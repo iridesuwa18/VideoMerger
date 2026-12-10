@@ -41,6 +41,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.google.common.collect.ImmutableList
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
@@ -368,7 +369,7 @@ class MainActivity : ComponentActivity() {
             builder.setEffects(
                 Effects(
                     emptyList(),
-                    listOf<Effect>(OverlayEffect(listOf<TextureOverlay>(overlay)))
+                    listOf<Effect>(OverlayEffect(ImmutableList.of<TextureOverlay>(overlay)))
                 )
             )
         }
