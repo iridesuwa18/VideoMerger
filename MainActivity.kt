@@ -6,18 +6,29 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.StateListDrawable
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
 import android.opengl.GLES20
 import android.os.Bundle
@@ -28,20 +39,29 @@ import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -79,6 +99,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.tanh
 
@@ -127,7 +148,7 @@ class SatValView(ctx: Context) : View(ctx) {
 
 enum class TStyle { BARS, SPLIT, BLINDS, BURST }
 enum class SpotKind { CUT, INTRO, OUTRO }
-enum class SoundKind { SWISH, RIFFLE, THUMP, TICK, CHIME, WHOOSH, CLANG, ZAP, BOOM, TING }
+enum class SoundKind { SWISH, RIFFLE, THUMP, TICK, CHIME, WHOOSH, CLANG, ZAP, BOOM, TING, RISER, DUCK }
 
 /** One moving piece of a transition (a bar, a half, a slab, a circle) with its stagger and stereo position. */
 class Elem(val inFrac: Float, val outFrac: Float, val pan: Float)
@@ -161,6 +182,10 @@ object Fx {
     const val LETTER_STEP = 0.04f
     const val SLAM = 0.24f
     const val EXIT = 0.3f
+
+    /** A-minor pentatonic (semitones above A3): the plates land as a rising run instead of random pitches. */
+    private val PENT = intArrayOf(0, 3, 5, 7, 10, 12, 15, 17, 19, 22)
+    private val CLINK = intArrayOf(0, 2, 4, 7, 9)
 
     /** Seconds each word of a multi-word label (split by '|') gets of the full-cover hold. */
     fun wordSeg(nWords: Int, cs: Float, ce: Float): Float =
@@ -207,10 +232,23 @@ object Fx {
         if (sp.kind != SpotKind.INTRO) {
             val inStart = cutT - sp.coverBefore - inS
             val d = inBar.coerceIn(0.16f, 0.45f)
+
+            // rising tension sweep that stops just short of the hit, while the rest of the mix dips under it
+            val riseLen = coverStart - 0.07f - inStart
+            if (riseLen > 0.12f) {
+                ev.add(SoundEvent(inStart, SoundKind.RISER, riseLen, 0f, 0.6f, a = 190f))
+                // DUCK is not a sound: gain = how far the mix drops (0.3 = to 30%) for the 0.1s before the hit
+                ev.add(SoundEvent(coverStart - 0.1f, SoundKind.DUCK, 0.1f, 0f, 0.3f))
+            }
+
+            // plates land in arrival order, each one a step higher on the scale
+            val order = el.indices.sortedBy { el[it].inFrac }
             for ((k, e) in el.withIndex()) {
                 val st = inStart + e.inFrac * inS + (inBar - d)
                 ev.add(SoundEvent(st, SoundKind.WHOOSH, d + 0.08f, e.pan, 0.7f, a = 1f))
-                ev.add(SoundEvent(st + d, SoundKind.CLANG, 0.5f, e.pan, 0.3f, a = 340f + ((k * 97) % 240)))
+                val step = (order.indexOf(k) * 9f / max(1, el.size - 1)).toInt().coerceIn(0, 9)
+                val hz = 220f * 2f.pow(PENT[step] / 12f)
+                ev.add(SoundEvent(st + d, SoundKind.CLANG, 0.5f, e.pan, 0.34f, a = hz))
             }
         }
 
@@ -227,7 +265,8 @@ object Fx {
                 if (label[i] == ' ') continue
                 val tk = ws + Fx.TEXT_DELAY + i * Fx.LETTER_STEP + Fx.SLAM * 0.55f
                 val pan = -0.6f + 1.2f * i / max(1, label.length - 1)
-                ev.add(SoundEvent(tk, SoundKind.CLANG, 0.2f, pan, 0.2f, a = 1500f + 90f * (i % 7)))
+                val hz = 1320f * 2f.pow(CLINK[(i * 3) % 5] / 12f)
+                ev.add(SoundEvent(tk, SoundKind.CLANG, 0.2f, pan, 0.1f + 0.05f * ((i * 7) % 3), a = hz))
             }
         }
 
@@ -276,6 +315,34 @@ object Synth {
         SoundKind.ZAP -> zap(ev)
         SoundKind.BOOM -> boom(ev)
         SoundKind.TING -> ting(ev)
+        SoundKind.RISER -> riser(ev)
+        SoundKind.DUCK -> FloatArray(0)
+    }
+
+    /** Rising tension: a detuned stereo tone that climbs in pitch over a noise sweep that opens up. a = start pitch in Hz. */
+    private fun riser(ev: SoundEvent): FloatArray {
+        val n = max(64, (ev.durS * SR).toInt())
+        val out = FloatArray(n * 2)
+        val rnd = java.util.Random(555L + (ev.timeS * 1000f).toLong())
+        val f0 = if (ev.a > 0f) ev.a else 200f
+        val tailN = max(1, (0.03f * SR).toInt()).toFloat()
+        var phL = 0f
+        var phR = 0f
+        var lp = 0f
+        for (i in 0 until n) {
+            val p = i / (n - 1f)
+            val f = f0 * 7f.pow(p)
+            phL += TWO_PI * f / SR
+            phR += TWO_PI * f * 1.006f / SR
+            val x = rnd.nextFloat() * 2f - 1f
+            lp += (0.02f + 0.6f * p * p) * (x - lp)
+            val env = p.pow(2.4f) * min(1f, (n - i) / tailN)
+            val tl = sin(phL) + 0.5f * sin(2f * phL) + 0.33f * sin(3f * phL)
+            val tr = sin(phR) + 0.5f * sin(2f * phR) + 0.33f * sin(3f * phR)
+            out[i * 2] = (tl * 0.2f + lp * 1.6f) * env * ev.gain
+            out[i * 2 + 1] = (tr * 0.2f + lp * 1.6f) * env * ev.gain
+        }
+        return out
     }
 
     private fun tailFade(i: Int, n: Int): Float = min(1f, (n - i) / 1500f)
@@ -576,17 +643,22 @@ object Synth {
 object SfxWriter {
     private class Group(var start: Float, var end: Float, val evs: ArrayList<SoundEvent>)
 
+    /** Seconds of room tail kept after the last cue of a group. */
+    private const val TAIL = 0.8f
+
     fun write(file: File, events: List<SoundEvent>, totalS: Float, volume: Float): Boolean {
         val sr = Synth.SR
         // keep the WAV a hair shorter than the video so it never extends the output
         val totalFrames = ((totalS - 0.25f) * sr).toInt()
-        if (totalFrames <= sr || events.isEmpty()) return false
+        val ducks = events.filter { it.kind == SoundKind.DUCK }
+        val sounds = events.filter { it.kind != SoundKind.DUCK }
+        if (totalFrames <= sr || sounds.isEmpty()) return false
 
-        val sorted = events.sortedBy { it.timeS }
+        val sorted = sounds.sortedBy { it.timeS }
         val groups = ArrayList<Group>()
         for (e in sorted) {
             val last = groups.lastOrNull()
-            val endT = e.timeS + e.durS + 0.05f
+            val endT = e.timeS + e.durS + 0.05f + TAIL
             if (last != null && e.timeS <= last.end) {
                 last.evs.add(e)
                 last.end = max(last.end, endT)
@@ -612,9 +684,11 @@ object SfxWriter {
                         if (idx >= 0 && idx < buf.size) buf[idx] += s[j] * volume
                     }
                 }
+                duck(buf, gs, ducks, sr)
+                reverb(buf, 0.26f)
                 val bytes = ByteArray(buf.size * 2)
                 for (i in buf.indices) {
-                    val v = (tanh(buf[i] * 0.95f) * 32767f).toInt()
+                    val v = (tanh(buf[i] * 0.9f) * 32767f).toInt()
                     bytes[i * 2] = (v and 0xFF).toByte()
                     bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
                 }
@@ -624,6 +698,64 @@ object SfxWriter {
             silence(os, totalFrames - pos)
         }
         return true
+    }
+
+    /** Dips the mix just before a hit (the dip eases in and out), so the impact feels much bigger. */
+    private fun duck(buf: FloatArray, gs: Int, ducks: List<SoundEvent>, sr: Int) {
+        val ge = gs + buf.size / 2
+        for (d in ducks) {
+            val ds = (d.timeS * sr).toInt()
+            val de = ((d.timeS + d.durS) * sr).toInt()
+            val from = max(ds, gs)
+            val to = min(de, ge)
+            if (to <= from) continue
+            val ramp = max(1, min((de - ds) / 3, (0.015f * sr).toInt()))
+            for (f in from until to) {
+                val k = min(1f, min(f - ds, de - f).toFloat() / ramp)
+                val gain = 1f - (1f - d.gain) * k
+                val idx = (f - gs) * 2
+                buf[idx] *= gain
+                buf[idx + 1] *= gain
+            }
+        }
+    }
+
+    /** Small stereo room (Freeverb-style: 4 damped combs + 2 allpasses per side) so the synth sounds like it is in a space. */
+    private fun reverb(buf: FloatArray, wet: Float) {
+        val frames = buf.size / 2
+        val fadeN = (0.3f * Synth.SR).toInt().toFloat()
+        for (ch in 0..1) {
+            val combLens = if (ch == 0) intArrayOf(1557, 1617, 1491, 1422) else intArrayOf(1580, 1640, 1514, 1445)
+            val apLens = if (ch == 0) intArrayOf(225, 556) else intArrayOf(248, 579)
+            val comb = Array(4) { FloatArray(combLens[it]) }
+            val combIdx = IntArray(4)
+            val combLp = FloatArray(4)
+            val ap = Array(2) { FloatArray(apLens[it]) }
+            val apIdx = IntArray(2)
+            for (i in 0 until frames) {
+                val x = buf[i * 2 + ch]
+                val input = x * 0.25f
+                var sum = 0f
+                for (c in 0 until 4) {
+                    val cb = comb[c]
+                    val y = cb[combIdx[c]]
+                    combLp[c] += 0.7f * (y - combLp[c])
+                    cb[combIdx[c]] = input + combLp[c] * 0.78f
+                    combIdx[c] = (combIdx[c] + 1) % cb.size
+                    sum += y
+                }
+                for (a in 0 until 2) {
+                    val ab = ap[a]
+                    val bo = ab[apIdx[a]]
+                    val out = -sum + bo
+                    ab[apIdx[a]] = sum + bo * 0.5f
+                    apIdx[a] = (apIdx[a] + 1) % ab.size
+                    sum = out
+                }
+                val tail = min(1f, (frames - i) / fadeN)
+                buf[i * 2 + ch] = x + sum * wet * tail
+            }
+        }
     }
 
     private fun header(frames: Int): ByteArray {
@@ -682,6 +814,37 @@ class TransitionOverlay(
 
     private val bw = max(2, videoW)
     private val bh = max(2, videoH)
+
+    // ---- texture layers (built once): halftone dots, film grain, vignette ----
+    private val dotTile: Bitmap = run {
+        val n = max(8, bh / 70)
+        val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(70, 0, 0, 0) }
+        Canvas(b).drawCircle(n / 2f, n / 2f, n * 0.27f, p)
+        b
+    }
+    private val dotPaint = Paint().apply {
+        val sh = BitmapShader(dotTile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        sh.setLocalMatrix(Matrix().apply { setRotate(30f) })
+        shader = sh
+    }
+    private val grainTile: Bitmap = run {
+        val r = java.util.Random(7)
+        val px = IntArray(128 * 128) { val v = r.nextInt(256); Color.argb(r.nextInt(40), v, v, v) }
+        Bitmap.createBitmap(px, 128, 128, Bitmap.Config.ARGB_8888)
+    }
+    private val grainShader = BitmapShader(grainTile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+    private val grainPaint = Paint().apply { shader = grainShader }
+    private val grainM = Matrix()
+    private val vigPaint = Paint().apply {
+        shader = RadialGradient(
+            bw / 2f, bh / 2f, hypot(bw / 2f, bh / 2f),
+            intArrayOf(0x00000000, 0x00000000, 0x88000000.toInt()),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+        )
+    }
+    private var glowMask: BlurMaskFilter? = null
+    private var glowR = -1f
     private val empty: Bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
     private var frames: Array<Bitmap>? = null
     private var canvases: List<Canvas> = emptyList()
@@ -839,6 +1002,24 @@ class TransitionOverlay(
         c.drawPath(path, linePaint)
     }
 
+    private fun halftone(c: Canvas) {
+        c.drawPath(path, dotPaint)
+    }
+
+    /** Vignette + moving film grain over the covered frame, so the flat shapes get some tooth. */
+    private fun finish(c: Canvas, t: Float, cov: Float) {
+        if (cov <= 0f) return
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        vigPaint.alpha = al(cov)
+        c.drawRect(0f, 0f, w, h, vigPaint)
+        val f = (t * 60f).toInt()
+        grainM.setTranslate(((f * 37) % 128).toFloat(), ((f * 91) % 128).toFloat())
+        grainShader.setLocalMatrix(grainM)
+        grainPaint.alpha = al(cov)
+        c.drawRect(0f, 0f, w, h, grainPaint)
+    }
+
     // ---------- lightning ----------
     private fun buildBolt(x0: Float, y0: Float, x1: Float, y1: Float, seg: Int, amp: Float, p: Path) {
         val dx = x1 - x0
@@ -860,6 +1041,17 @@ class TransitionOverlay(
     }
 
     private fun strokeBolt(c: Canvas, a: Float, wd: Float) {
+        // soft outer glow first
+        val gr = max(4f, wd * 4f)
+        if (gr != glowR) {
+            glowMask = BlurMaskFilter(gr, BlurMaskFilter.Blur.NORMAL)
+            glowR = gr
+        }
+        strokeP.maskFilter = glowMask
+        strokeP.color = Color.argb(al(0.55f * a), Color.red(boltGlow), Color.green(boltGlow), Color.blue(boltGlow))
+        strokeP.strokeWidth = wd * 6f
+        c.drawPath(boltPath, strokeP)
+        strokeP.maskFilter = null
         strokeP.color = Color.argb(al(0.6f * a), 0, 0, 0)
         strokeP.strokeWidth = wd * 4.4f
         c.drawPath(boltPath, strokeP)
@@ -1026,6 +1218,14 @@ class TransitionOverlay(
         val shk = if (tt in 0f..0.6f) exp(-tt * 8f) else 0f
         c.save()
         if (shk > 0.02f) c.translate(sin(tt * 140f) * h * 0.008f * shk, cos(tt * 113f) * h * 0.006f * shk)
+        // punch: the whole slab set swells and twists a touch on each hit (direction alternates per word)
+        val pk = if (tt in 0f..0.5f) exp(-tt * 9f) else 0f
+        if (pk > 0.01f) {
+            val sgn = if ((salt and 1L) == 0L) 1f else -1f
+            val sc = 1f + 0.05f * pk
+            c.scale(sc, sc, bw / 2f, h / 2f)
+            c.rotate(sgn * 0.8f * pk, bw / 2f, h / 2f)
+        }
         when (sp.style) {
             TStyle.BARS -> drawBars(c, t, inStart, outStart)
             TStyle.SPLIT -> drawSplit(c, t, inStart, outStart, cs)
@@ -1037,6 +1237,7 @@ class TransitionOverlay(
         val cov = min((t - cs) / 0.15f, (ce - t) / 0.15f).coerceIn(0f, 1f)
         if (sp.style != TStyle.BURST) speedLines(c, t, cov, h * 0.21f)
         scanlines(c, cov)
+        finish(c, t, cov)
         impactFx(c, t, ist, ce, sp.style, mode, salt)
 
         // hard retro hit-flash: white, colour, half white
@@ -1085,6 +1286,19 @@ class TransitionOverlay(
             val u1 = u0 + sw + 3f
             val base = opaque(if (top) colA else colB)
 
+            // motion-blur ghosts: faint copies of where the plate was a moment ago
+            if (away > 0.02f) {
+                for (gI in 1..2) {
+                    val ag = awayOf(t - gI * 0.028f, inStart, outStart, elBars[k])
+                    if (abs(ag - away) < 0.015f || ag >= 1f) continue
+                    c.save()
+                    c.translate(ag * s * 1.02f * dir, -ag * h * 1.02f * dir)
+                    slantPoly(u0, u1, 0f, h, h, s, path)
+                    fillA(c, base, if (gI == 1) 85 else 45)
+                    c.restore()
+                }
+            }
+
             c.save()
             c.translate(dx, dy)
             // hard offset shadow
@@ -1093,6 +1307,7 @@ class TransitionOverlay(
             // solid body
             slantPoly(u0, u1, 0f, h, h, s, path)
             fill(c, base)
+            halftone(c)
             // dark trailing stripe + bright catch-light stripe (flat, retro)
             slantPoly(u1 - sw * 0.24f, u1, 0f, h, h, s, path)
             fill(c, mix(base, Color.BLACK, 0.35f))
@@ -1153,6 +1368,7 @@ class TransitionOverlay(
                 c.restore()
             }
             fill(c, if (front) col else mix(col, Color.BLACK, 0.3f))
+            halftone(c)
             outline(c, ol)
             if (front) {
                 if (left) slantPoly(cx - pull - ol * 2.5f, cx - pull, 0f, h, h, s, path)
@@ -1181,6 +1397,17 @@ class TransitionOverlay(
             val y0 = i * rowH - 1f
             val y1 = (i + 1) * rowH + 1f
             val base = opaque(if (i % 2 == 0) colA else colB)
+            if (away > 0.02f) {
+                for (gI in 1..2) {
+                    val ag = awayOf(t - gI * 0.028f, inStart, outStart, elBlinds[i])
+                    if (abs(ag - away) < 0.015f || ag >= 1f) continue
+                    c.save()
+                    c.translate(if (fromLeft) -ag * travel else ag * travel, 0f)
+                    hBand(xl, xr, y0, y1, y0, y1, s2, path)
+                    fillA(c, base, if (gI == 1) 85 else 45)
+                    c.restore()
+                }
+            }
             c.save()
             c.translate(if (fromLeft) -away * travel else away * travel, 0f)
             // hard shadow below the slab
@@ -1192,6 +1419,7 @@ class TransitionOverlay(
             // solid body + light top stripe + dark bottom stripe
             hBand(xl, xr, y0, y1, y0, y1, s2, path)
             fill(c, base)
+            halftone(c)
             hBand(xl, xr, y0 + rowH * 0.10f, y0 + rowH * 0.18f, y0, y1, s2, path)
             fill(c, mix(base, Color.WHITE, 0.55f))
             hBand(xl, xr, y1 - rowH * 0.30f, y1, y0, y1, s2, path)
@@ -1225,6 +1453,7 @@ class TransitionOverlay(
             paint.shader = null
             paint.color = if (i == 0) mix(base, Color.BLACK, 0.25f) else base
             c.drawCircle(cx, cy, r, paint)
+            c.drawCircle(cx, cy, r, dotPaint)
             if (i == 1) {
                 clip.reset()
                 clip.addCircle(cx, cy, r, Path.Direction.CW)
@@ -1392,6 +1621,11 @@ class TransitionPreviewView(ctx: Context) : View(ctx) {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val clipP = Path()
+    var frameA: Bitmap? = null
+    var frameB: Bitmap? = null
+    private val srcR = Rect()
+    private val dstR = RectF()
+    private val scrim = Paint().apply { color = 0x88000000.toInt() }
     private var shA: LinearGradient? = null
     private var shB: LinearGradient? = null
 
@@ -1459,14 +1693,33 @@ class TransitionPreviewView(ctx: Context) : View(ctx) {
         val ov = overlay
         c.save()
         c.clipPath(clipP)
-        bg.shader = if (sp != null && t >= 0f) shB else shA
-        c.drawRect(0f, 0f, w, h, bg)
+        // real footage from the first two clips when there is some, otherwise a gradient stand-in
+        val fa = frameA
+        val fr = if (sp != null && t >= 0f) (frameB ?: fa) else fa
+        if (fr != null) {
+            val fw = fr.width.toFloat()
+            val fh = fr.height.toFloat()
+            val scale = max(w / fw, h / fh)
+            val sw = (w / scale).toInt()
+            val sh = (h / scale).toInt()
+            val sx = ((fw - sw) / 2f).toInt()
+            val sy = ((fh - sh) / 2f).toInt()
+            srcR.set(sx, sy, sx + sw, sy + sh)
+            dstR.set(0f, 0f, w, h)
+            c.drawBitmap(fr, srcR, dstR, null)
+        } else {
+            bg.shader = if (sp != null && t >= 0f) shB else shA
+            c.drawRect(0f, 0f, w, h, bg)
+        }
         if (sp != null && ov != null) {
-            val ph = ((t * 0.3f) % 1f + 1f) % 1f
-            dot.color = 0x66FFFFFF
-            c.drawCircle(w * (0.15f + 0.7f * ph), h * 0.62f, h * 0.16f, dot)
+            if (fr == null) {
+                val ph = ((t * 0.3f) % 1f + 1f) % 1f
+                dot.color = 0x66FFFFFF
+                c.drawCircle(w * (0.15f + 0.7f * ph), h * 0.62f, h * 0.16f, dot)
+            }
             ov.drawPreview(c, t, sp)
         } else {
+            if (fr != null) c.drawRect(0f, 0f, w, h, scrim)
             c.drawText("Tap a preview button", w / 2f, h / 2f + hint.textSize / 3f, hint)
         }
         c.restore()
@@ -1727,22 +1980,133 @@ class Clip(
     val durMs: Long,
     var transAfter: Boolean = true,
     /** Custom text for the transition after this clip (null = automatic "ROUND n | FIGHT!"). */
-    var transText: String? = null
+    var transText: String? = null,
+    var thumb: Bitmap? = null,
+    var vw: Int = 0,
+    var vh: Int = 0
 )
+
+/** Tiny glyph for each transition style, drawn in code so it can be tinted. */
+class StyleIconView(ctx: Context, private val kind: Int) : View(ctx) {
+    var tint: Int = Color.WHITE
+        set(v) { field = v; invalidate() }
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val path = Path()
+
+    private fun quad(x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float, c: Canvas) {
+        path.reset()
+        path.moveTo(x0, y0); path.lineTo(x1, y1); path.lineTo(x2, y2); path.lineTo(x3, y3)
+        path.close()
+        c.drawPath(path, p)
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        p.color = tint
+        when (kind) {
+            0 -> {
+                val r = min(w, h) * 0.12f
+                for (ix in 0..1) for (iy in 0..1) c.drawCircle(w * (0.3f + 0.4f * ix), h * (0.3f + 0.4f * iy), r, p)
+            }
+            1 -> for (i in 0 until 4) {
+                val x = w * (0.08f + i * 0.22f)
+                quad(x + w * 0.1f, h * 0.12f, x + w * 0.24f, h * 0.12f, x + w * 0.14f, h * 0.88f, x, h * 0.88f, c)
+            }
+            2 -> {
+                quad(w * 0.08f, h * 0.12f, w * 0.52f, h * 0.12f, w * 0.42f, h * 0.88f, w * 0.08f, h * 0.88f, c)
+                quad(w * 0.6f, h * 0.12f, w * 0.92f, h * 0.12f, w * 0.92f, h * 0.88f, w * 0.5f, h * 0.88f, c)
+            }
+            3 -> for (i in 0 until 3) {
+                val y = h * (0.14f + i * 0.28f)
+                c.drawRect(w * 0.1f, y, w * 0.9f, y + h * 0.17f, p)
+            }
+            else -> {
+                path.reset()
+                path.moveTo(w * 0.6f, h * 0.06f); path.lineTo(w * 0.24f, h * 0.56f); path.lineTo(w * 0.46f, h * 0.56f)
+                path.lineTo(w * 0.36f, h * 0.94f); path.lineTo(w * 0.76f, h * 0.4f); path.lineTo(w * 0.54f, h * 0.4f)
+                path.lineTo(w * 0.68f, h * 0.06f)
+                path.close()
+                c.drawPath(path, p)
+            }
+        }
+    }
+}
+
+/** Two-colour palette preset: diagonal split, ringed when it is the active one. */
+class SwatchView(ctx: Context, private val a: Int, private val b: Int) : View(ctx) {
+    var picked: Boolean = false
+        set(v) { field = v; invalidate() }
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val clip = Path()
+    private val tri = Path()
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val r = w * 0.28f
+        clip.reset()
+        clip.addRoundRect(RectF(0f, 0f, w, h), r, r, Path.Direction.CW)
+        c.save()
+        c.clipPath(clip)
+        p.style = Paint.Style.FILL
+        p.color = a
+        c.drawRect(0f, 0f, w, h, p)
+        tri.reset()
+        tri.moveTo(w, 0f); tri.lineTo(w, h); tri.lineTo(0f, h)
+        tri.close()
+        p.color = b
+        c.drawPath(tri, p)
+        c.restore()
+        p.style = Paint.Style.STROKE
+        val sw = if (picked) w * 0.1f else w * 0.04f
+        p.strokeWidth = sw
+        p.color = if (picked) Color.WHITE else 0x55FFFFFF
+        c.drawRoundRect(RectF(sw / 2f, sw / 2f, w - sw / 2f, h - sw / 2f), r, r, p)
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
-    private val BG = 0xFFF2F4F8.toInt()
-    private val CARD = 0xFFFFFFFF.toInt()
-    private val INK = 0xFF1B1F27.toInt()
-    private val GRAY = 0xFF6B7280.toInt()
-    private val ACCENT = 0xFF1565C0.toInt()
-    private val GO = 0xFF2E7D32.toInt()
+    // ---- look: dark arcade, same yellow / red / cyan as the transitions ----
+    private val BG = 0xFF0A0C12.toInt()
+    private val CARD = 0xFF141925.toInt()
+    private val FIELD = 0xFF1D2433.toInt()
+    private val STROKE = 0xFF2B3348.toInt()
+    private val INK = 0xFFF3F5FA.toInt()
+    private val GRAY = 0xFF8A92A6.toInt()
+    private val ACCENT = 0xFFFFD23F.toInt()
+    private val ACCENT_INK = 0xFF15120A.toInt()
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private val palettes = listOf(
+        0xFF0B1F3A.toInt() to 0xFFE63946.toInt(),
+        0xFF111111.toInt() to 0xFFFFD23F.toInt(),
+        0xFF5B21B6.toInt() to 0xFF22D3EE.toInt(),
+        0xFF065F46.toInt() to 0xFFF97316.toInt(),
+        0xFFB91C1C.toInt() to 0xFFF5F5F5.toInt()
+    )
 
     private val clips = mutableListOf<Clip>()
+    private lateinit var scroll: ScrollView
     private lateinit var listBox: LinearLayout
+    private lateinit var bottomBar: LinearLayout
     private lateinit var status: TextView
-    private lateinit var mergeBtn: Button
+    private lateinit var summary: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var mergeBtn: TextView
+    private lateinit var cancelBtn: TextView
+    private lateinit var resultRow: LinearLayout
+    private lateinit var undoBar: LinearLayout
+    private lateinit var undoText: TextView
+    private lateinit var introEdit: EditText
+    private lateinit var outroEdit: EditText
+    private lateinit var preview: TransitionPreviewView
+    private lateinit var topColorRow: LinearLayout
+    private lateinit var bottomColorRow: LinearLayout
+    private var swatches: List<SwatchView> = emptyList()
+
     private var inS = 1.0f
     private var holdS = 2.4f
     private var outS = 1.0f
@@ -1754,17 +2118,33 @@ class MainActivity : ComponentActivity() {
     private var sfxVol = 0.7f
     private var introOn = true
     private var outroOn = true
-    private lateinit var introEdit: EditText
-    private lateinit var outroEdit: EditText
-    private lateinit var preview: TransitionPreviewView
+    private var introText = "LET'S START!"
+    private var outroText = "IT'S FINISHED!"
+
     private var fillStats = FillStats()
     private var transformer: Transformer? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var titleFace: Typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
+    private val prefs by lazy { getSharedPreferences("vm", Context.MODE_PRIVATE) }
+
+    private var exportToken = 0
+    private var previewToken = 0
+    private var curSfx: File? = null
+    private var lastSaved: Uri? = null
+    private var removed: Pair<Int, Clip>? = null
+    private var player: MediaPlayer? = null
+
+    private val hideUndo = Runnable { undoBar.visibility = View.GONE }
 
     private val picker =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            uris.forEach { clips.add(Clip(it, displayName(it), durationMs(it))) }
+            val added = uris.map { Clip(it, displayName(it), durationMs(it)) }
+            clips.addAll(added)
             renderList()
+            Thread {
+                for (c in added) loadMeta(c)
+                runOnUiThread { renderList() }
+            }.start()
         }
 
     // ---------- small UI helpers ----------
@@ -1777,47 +2157,118 @@ class MainActivity : ComponentActivity() {
             if (strokeColor != null) setStroke(dp(1), strokeColor)
         }
 
-    private fun pill(label: String, color: Int): Button = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = 16f
-        setTextColor(Color.WHITE)
-        background = rounded(color, 28)
-        stateListAnimator = null
+    private fun tick(v: View) {
+        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
     }
+
+    /** Chunky arcade button background: body with a hard offset shadow; it drops onto the shadow when pressed. */
+    private fun hardBg(fill: Int, stroke: Int, shadow: Int): StateListDrawable {
+        fun layers(down: Boolean): LayerDrawable {
+            val sh = GradientDrawable().apply { setColor(shadow); cornerRadius = dp(12).toFloat() }
+            val body = GradientDrawable().apply {
+                setColor(fill); cornerRadius = dp(12).toFloat(); setStroke(dp(2), stroke)
+            }
+            return LayerDrawable(arrayOf<Drawable>(sh, body)).apply {
+                setLayerInset(0, dp(3), dp(3), 0, 0)
+                if (down) setLayerInset(1, dp(3), dp(3), 0, 0) else setLayerInset(1, 0, 0, dp(3), dp(3))
+            }
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), layers(true))
+            addState(intArrayOf(), layers(false))
+        }
+    }
+
+    private fun btn(label: String, primary: Boolean, small: Boolean = false, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            textSize = if (small) 13f else 16f
+            typeface = titleFace
+            letterSpacing = 0.06f
+            isAllCaps = true
+            setTextColor(if (primary) ACCENT_INK else INK)
+            val v = if (small) 8 else 13
+            setPadding(dp(if (small) 12 else 14), dp(v), dp(if (small) 15 else 17), dp(v + 3))
+            background = if (primary) hardBg(ACCENT, Color.BLACK, 0xFF9A7B12.toInt())
+            else hardBg(FIELD, STROKE, 0xFF05060A.toInt())
+            isClickable = true
+            setOnClickListener { tick(this); onClick() }
+        }
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(CARD, 16)
-        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = rounded(CARD, 16, STROKE)
+        setPadding(dp(16), dp(14), dp(16), dp(16))
     }
 
     private fun lp(topDp: Int = 0) =
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { topMargin = dp(topDp) }
+        LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(topDp) }
+
+    private fun sectionTitle(label: String): LinearLayout = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        addView(
+            View(this@MainActivity).apply { setBackgroundColor(ACCENT) },
+            LinearLayout.LayoutParams(dp(4), dp(16)).apply { marginEnd = dp(8) }
+        )
+        addView(TextView(this@MainActivity).apply {
+            text = label
+            textSize = 16f
+            typeface = titleFace
+            letterSpacing = 0.08f
+            setTextColor(INK)
+        })
+    }
 
     private fun slider(label: String, max: Int, start: Int, fmt: (Int) -> String, onChange: (Int) -> Unit): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val text = TextView(this).apply {
-            this.text = label + fmt(start)
-            setTextColor(INK)
-            textSize = 15f
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        head.addView(
+            TextView(this).apply { text = label; textSize = 14f; setTextColor(GRAY) },
+            LinearLayout.LayoutParams(0, WRAP, 1f)
+        )
+        val value = TextView(this).apply {
+            text = fmt(start); textSize = 14f; typeface = Typeface.MONOSPACE; setTextColor(ACCENT)
         }
+        head.addView(value)
         val bar = SeekBar(this).apply {
             this.max = max
             progress = start
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(STROKE)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     onChange(p)
-                    text.text = label + fmt(p)
+                    value.text = fmt(p)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        box.addView(text)
+        box.addView(head)
         box.addView(bar)
         return box
+    }
+
+    private fun toggleRow(label: String, on: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        row.addView(
+            TextView(this).apply { text = label; textSize = 15f; setTextColor(INK) },
+            LinearLayout.LayoutParams(0, WRAP, 1f)
+        )
+        val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        val sw = Switch(this).apply {
+            isChecked = on
+            thumbTintList = ColorStateList(states, intArrayOf(ACCENT, GRAY))
+            trackTintList = ColorStateList(states, intArrayOf(0x66FFD23F, STROKE))
+            setOnCheckedChangeListener { v, b -> tick(v); onChange(b) }
+        }
+        row.addView(sw)
+        return row
     }
 
     private fun hexOf(c: Int) = "#%06X".format(c and 0xFFFFFF)
@@ -1828,15 +2279,14 @@ class MainActivity : ComponentActivity() {
             setPadding(0, dp(8), 0, dp(4))
         }
         row.addView(
-            TextView(this).apply { text = label; textSize = 15f; setTextColor(INK) },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            TextView(this).apply { text = label; textSize = 14f; setTextColor(GRAY) },
+            LinearLayout.LayoutParams(0, WRAP, 1f)
         )
         var cur = initial
         val hexLabel = TextView(this).apply {
-            text = hexOf(cur) + "   "
             textSize = 13f
             typeface = Typeface.MONOSPACE
-            setTextColor(GRAY)
+            setTextColor(INK)
         }
         row.addView(hexLabel)
         val chip = View(this)
@@ -1844,7 +2294,7 @@ class MainActivity : ComponentActivity() {
             chip.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(cur)
-                setStroke(dp(2), 0xFFBDBDBD.toInt())
+                setStroke(dp(2), 0xFF4A5470.toInt())
             }
             hexLabel.text = hexOf(cur) + "   "
         }
@@ -1854,8 +2304,15 @@ class MainActivity : ComponentActivity() {
         }
         chip.setOnClickListener(open)
         hexLabel.setOnClickListener(open)
-        row.addView(chip, LinearLayout.LayoutParams(dp(40), dp(40)))
+        row.addView(chip, LinearLayout.LayoutParams(dp(38), dp(38)))
+        // lets a palette preset repaint this row from outside
+        row.tag = { c: Int -> cur = c; paintChip() }
         return row
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setRowColor(row: LinearLayout, c: Int) {
+        (row.tag as? (Int) -> Unit)?.invoke(c)
     }
 
     private fun pickColor(initial: Int, onPicked: (Int) -> Unit) {
@@ -1930,7 +2387,7 @@ class MainActivity : ComponentActivity() {
         })
 
         refresh(updateHex = false)
-        box.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)))
+        box.addView(sv, LinearLayout.LayoutParams(MATCH, dp(220)))
         box.addView(hueBar, lp(14).apply { height = dp(36) })
         box.addView(preview, lp(14).apply { height = dp(36) })
         box.addView(TextView(this).apply {
@@ -1948,49 +2405,84 @@ class MainActivity : ComponentActivity() {
         dlg.show()
     }
 
-    private fun chipRow(labels: List<String>, selected: Int, onSelect: (Int) -> Unit): LinearLayout {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val chips = ArrayList<TextView>()
-        fun paintChips(sel: Int) {
-            chips.forEachIndexed { i, tv ->
+    /** Transition style picker: each option has its own little glyph. */
+    private fun styleChips(selected: Int, onSelect: (Int) -> Unit): LinearLayout {
+        val labels = listOf("Mix", "Clash", "Versus", "Strike", "Thunder")
+        val row = LinearLayout(this)
+        val cells = ArrayList<LinearLayout>()
+        val icons = ArrayList<StyleIconView>()
+        val names = ArrayList<TextView>()
+        fun paintAll(sel: Int) {
+            for (i in cells.indices) {
                 val on = i == sel
-                tv.background = rounded(if (on) ACCENT else 0xFFE5E7EB.toInt(), 18)
-                tv.setTextColor(if (on) Color.WHITE else INK)
+                cells[i].background = if (on) rounded(ACCENT, 12, Color.BLACK) else rounded(FIELD, 12, STROKE)
+                names[i].setTextColor(if (on) ACCENT_INK else GRAY)
+                icons[i].tint = if (on) ACCENT_INK else GRAY
             }
         }
         labels.forEachIndexed { i, l ->
-            val tv = TextView(this).apply {
-                text = l
-                textSize = 13f
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(9), dp(4), dp(9))
-                setOnClickListener { onSelect(i); paintChips(i) }
+                setPadding(dp(2), dp(10), dp(2), dp(8))
+                setOnClickListener { tick(this); onSelect(i); paintAll(i) }
             }
-            chips.add(tv)
+            val ic = StyleIconView(this, i)
+            val nm = TextView(this).apply {
+                text = l.uppercase(); textSize = 11f; typeface = titleFace; letterSpacing = 0.05f
+                gravity = Gravity.CENTER
+            }
+            cell.addView(ic, LinearLayout.LayoutParams(dp(26), dp(22)))
+            cell.addView(nm, lp(4))
+            cells.add(cell); icons.add(ic); names.add(nm)
             row.addView(
-                tv,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { if (i > 0) leftMargin = dp(6) }
+                cell,
+                LinearLayout.LayoutParams(0, WRAP, 1f).apply { if (i > 0) marginStart = dp(6) }
             )
         }
-        paintChips(selected)
+        paintAll(selected)
         return row
     }
 
-    private fun checkRow(label: String, on: Boolean, onChange: (Boolean) -> Unit): CheckBox =
-        CheckBox(this).apply {
-            text = label
-            textSize = 15f
-            setTextColor(INK)
-            isChecked = on
-            setOnCheckedChangeListener { _, b -> onChange(b) }
+    private fun paletteRow(): LinearLayout {
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val list = ArrayList<SwatchView>()
+        fun refreshSel() { palettes.forEachIndexed { i, p -> list[i].picked = colTop == p.first && colBottom == p.second } }
+        palettes.forEach { p ->
+            val sv = SwatchView(this, p.first, p.second)
+            sv.setOnClickListener {
+                tick(it)
+                colTop = p.first; colBottom = p.second
+                setRowColor(topColorRow, colTop); setRowColor(bottomColorRow, colBottom)
+                refreshSel()
+            }
+            list.add(sv)
+            row.addView(sv, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(8) })
         }
+        swatches = list
+        refreshSel()
+        val swap = TextView(this).apply {
+            text = "⇄"; textSize = 20f; setTextColor(INK); gravity = Gravity.CENTER
+            background = rounded(FIELD, 10, STROKE)
+            setOnClickListener {
+                tick(this)
+                val t = colTop; colTop = colBottom; colBottom = t
+                setRowColor(topColorRow, colTop); setRowColor(bottomColorRow, colBottom)
+                refreshSel()
+            }
+        }
+        row.addView(swap, LinearLayout.LayoutParams(dp(40), dp(40)))
+        return row
+    }
 
     private fun textField(initial: String, hintText: String): EditText = EditText(this).apply {
         setText(initial)
         hint = hintText
         textSize = 15f
         setTextColor(INK)
+        setHintTextColor(GRAY)
+        background = rounded(FIELD, 10, STROKE)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
         isSingleLine = true
         inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
@@ -2007,89 +2499,169 @@ class MainActivity : ComponentActivity() {
     /** Automatic round number: counts only the transitions that are switched on. */
     private fun autoRound(i: Int): Int = (0..i).count { clips[it].transAfter } + 1
 
+    // ---------- settings ----------
+    private fun loadSettings() {
+        styleChoice = prefs.getInt("style", 0)
+        inS = prefs.getFloat("inS", inS)
+        holdS = prefs.getFloat("holdS", holdS)
+        outS = prefs.getFloat("outS", outS)
+        colTop = prefs.getInt("colTop", colTop)
+        colBottom = prefs.getInt("colBottom", colBottom)
+        sfxOn = prefs.getBoolean("sfxOn", sfxOn)
+        sfxVol = prefs.getFloat("sfxVol", sfxVol)
+        introOn = prefs.getBoolean("introOn", introOn)
+        outroOn = prefs.getBoolean("outroOn", outroOn)
+        introText = prefs.getString("introText", introText) ?: introText
+        outroText = prefs.getString("outroText", outroText) ?: outroText
+    }
+
+    private fun saveSettings() {
+        val it1 = if (::introEdit.isInitialized) introEdit.text.toString() else introText
+        val ot1 = if (::outroEdit.isInitialized) outroEdit.text.toString() else outroText
+        prefs.edit()
+            .putInt("style", styleChoice)
+            .putFloat("inS", inS).putFloat("holdS", holdS).putFloat("outS", outS)
+            .putInt("colTop", colTop).putInt("colBottom", colBottom)
+            .putBoolean("sfxOn", sfxOn).putFloat("sfxVol", sfxVol)
+            .putBoolean("introOn", introOn).putBoolean("outroOn", outroOn)
+            .putString("introText", it1).putString("outroText", ot1)
+            .apply()
+    }
+
     // ---------- screen ----------
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try {
+            titleFace = Typeface.createFromAsset(assets, "fonts/anton.ttf")
+        } catch (e: Exception) {
+            // keep the system fallback
+        }
+        loadSettings()
+        window.statusBarColor = BG
+        window.navigationBarColor = CARD
 
-        val scroll = ScrollView(this).apply { setBackgroundColor(BG); isFillViewport = true }
+        val frame = FrameLayout(this).apply { setBackgroundColor(BG) }
+        scroll = ScrollView(this).apply { isFillViewport = true; overScrollMode = View.OVER_SCROLL_NEVER }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(36), dp(16), dp(28))
+            setPadding(dp(16), dp(20), dp(16), dp(210))
         }
         scroll.addView(root)
+        frame.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
 
+        // ----- header -----
         root.addView(TextView(this).apply {
-            text = "Video Merger"
-            textSize = 30f
+            val sb = SpannableString("VIDEO MERGER")
+            sb.setSpan(ForegroundColorSpan(ACCENT), 6, 12, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text = sb
+            textSize = 38f
+            typeface = titleFace
+            letterSpacing = 0.03f
             setTextColor(INK)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "Join clips with retro battle-style transitions"
-            textSize = 14f
+            text = "Battle-style transitions for your clips"
+            textSize = 13f
             setTextColor(GRAY)
         })
 
-        val add = pill("+  Add videos", ACCENT).apply { setOnClickListener { picker.launch(arrayOf("video/*")) } }
-        root.addView(add, lp(16))
+        // ----- clips -----
+        val clipsHead = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        clipsHead.addView(sectionTitle("CLIPS"), LinearLayout.LayoutParams(0, WRAP, 1f))
+        clipsHead.addView(btn("+ Add", true, small = true) { picker.launch(arrayOf("video/*")) })
+        root.addView(clipsHead, lp(22))
 
         listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(listBox, lp(8))
+        root.addView(listBox, lp(10))
 
+        // ----- transitions -----
         val style = card()
-        style.addView(TextView(this).apply {
-            text = "Transition style"
-            textSize = 17f
-            setTextColor(INK)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        })
-        style.addView(
-            chipRow(listOf("Mix", "Clash", "Versus", "Strike", "Thunder"), styleChoice) { styleChoice = it },
-            lp(10)
-        )
-        style.addView(slider("Bars in: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { inS = 0.2f + it * 0.1f }, lp(10))
-        style.addView(slider("Hold (full cover): ", 40, 24, { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(10))
-        style.addView(slider("Bars out: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { outS = 0.2f + it * 0.1f }, lp(10))
-        style.addView(colorRow("Top bars", colTop) { colTop = it }, lp(8))
-        style.addView(colorRow("Bottom bars", colBottom) { colBottom = it }, lp(0))
+        style.addView(sectionTitle("TRANSITIONS"))
+        style.addView(styleChips(styleChoice) { styleChoice = it }, lp(12))
+        style.addView(slider("Bars in", 28, ((inS - 0.2f) / 0.1f).roundToInt(), { "%.1fs".format(0.2f + it * 0.1f) }) { inS = 0.2f + it * 0.1f }, lp(14))
+        style.addView(slider("Hold (full cover)", 40, (holdS * 10f).roundToInt(), { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(6))
+        style.addView(slider("Bars out", 28, ((outS - 0.2f) / 0.1f).roundToInt(), { "%.1fs".format(0.2f + it * 0.1f) }) { outS = 0.2f + it * 0.1f }, lp(6))
+        style.addView(TextView(this).apply { text = "COLOURS"; textSize = 12f; typeface = titleFace; letterSpacing = 0.1f; setTextColor(GRAY) }, lp(16))
+        topColorRow = colorRow("Top bars", colTop) { colTop = it; swatches.forEachIndexed { i, s -> s.picked = colTop == palettes[i].first && colBottom == palettes[i].second } }
+        bottomColorRow = colorRow("Bottom bars", colBottom) { colBottom = it; swatches.forEachIndexed { i, s -> s.picked = colTop == palettes[i].first && colBottom == palettes[i].second } }
+        style.addView(paletteRow(), lp(8))
+        style.addView(topColorRow, lp(4))
+        style.addView(bottomColorRow, lp(0))
         preview = TransitionPreviewView(this)
-        style.addView(preview, lp(14))
+        style.addView(preview, lp(16))
         val prevRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val half = { m: Int ->
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(m) }
+            LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(m) }
         }
-        prevRow.addView(pill("▶  Transition", ACCENT).apply { setOnClickListener { previewTransition() } }, half(0))
-        prevRow.addView(pill("▶  Intro", ACCENT).apply { setOnClickListener { previewIntro() } }, half(8))
-        style.addView(prevRow, lp(8))
-        root.addView(style, lp(14))
+        prevRow.addView(btn("▶ Transition", false, small = true) { previewTransition() }, half(0))
+        prevRow.addView(btn("▶ Intro", false, small = true) { previewIntro() }, half(10))
+        style.addView(prevRow, lp(12))
+        root.addView(style, lp(18))
 
+        // ----- intro / outro / sound -----
         val extras = card()
-        extras.addView(TextView(this).apply {
-            text = "Intro, outro & sound"
-            textSize = 17f
-            setTextColor(INK)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        })
-        extras.addView(checkRow("Intro at the start", introOn) { introOn = it }, lp(6))
-        introEdit = textField("LET'S START!", "Intro text")
+        extras.addView(sectionTitle("INTRO, OUTRO & SOUND"))
+        extras.addView(toggleRow("Intro at the start", introOn) { introOn = it }, lp(8))
+        introEdit = textField(introText, "Intro text")
         extras.addView(introEdit, lp(0))
-        extras.addView(checkRow("Outro at the end", outroOn) { outroOn = it }, lp(8))
-        outroEdit = textField("IT'S FINISHED!", "Outro text")
+        extras.addView(toggleRow("Outro at the end", outroOn) { outroOn = it }, lp(8))
+        outroEdit = textField(outroText, "Outro text")
         extras.addView(outroEdit, lp(0))
-        extras.addView(checkRow("Sound effects (metal clash & lightning)", sfxOn) { sfxOn = it }, lp(10))
-        extras.addView(slider("SFX volume: ", 100, 70, { "$it%" }) { sfxVol = it / 100f }, lp(4))
-        root.addView(extras, lp(12))
+        extras.addView(toggleRow("Sound effects", sfxOn) { sfxOn = it }, lp(8))
+        extras.addView(slider("SFX volume", 100, (sfxVol * 100f).roundToInt(), { "$it%" }) { sfxVol = it / 100f }, lp(2))
+        root.addView(extras, lp(14))
 
-        mergeBtn = pill("Merge videos", GO).apply { setOnClickListener { merge() } }
-        root.addView(mergeBtn, lp(18))
+        // ----- sticky bottom bar -----
+        bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply { setColor(CARD); setStroke(dp(1), STROKE) }
+            setPadding(dp(16), dp(10), dp(16), dp(12))
+        }
+        undoBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = rounded(FIELD, 10)
+            setPadding(dp(12), dp(4), dp(4), dp(4))
+        }
+        undoText = TextView(this).apply { textSize = 13f; setTextColor(INK); maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        undoBar.addView(undoText, LinearLayout.LayoutParams(0, WRAP, 1f))
+        undoBar.addView(TextView(this).apply {
+            text = "UNDO"; textSize = 14f; typeface = titleFace; letterSpacing = 0.08f
+            setTextColor(ACCENT); setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener { undoRemove() }
+        })
+        bottomBar.addView(undoBar, lp(0).apply { bottomMargin = dp(8) })
 
-        status = TextView(this).apply { textSize = 13f; setTextColor(GRAY); setPadding(dp(4), dp(10), dp(4), 0) }
-        root.addView(status, lp(0))
+        summary = TextView(this).apply { textSize = 12f; setTextColor(GRAY) }
+        bottomBar.addView(summary)
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(STROKE)
+        }
+        bottomBar.addView(progressBar, lp(8).apply { height = dp(6) })
+        status = TextView(this).apply { textSize = 13f; setTextColor(INK); visibility = View.GONE }
+        bottomBar.addView(status, lp(6))
 
-        setContentView(scroll)
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        mergeBtn = btn("Merge videos", true) { merge() }
+        cancelBtn = btn("Cancel", false) { cancelExport() }.apply { visibility = View.GONE }
+        btnRow.addView(mergeBtn, LinearLayout.LayoutParams(0, WRAP, 1f))
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, WRAP, 1f))
+        bottomBar.addView(btnRow, lp(10))
+
+        resultRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; visibility = View.GONE }
+        resultRow.addView(btn("▶ Play", false, small = true) { playLast() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        resultRow.addView(btn("Share", false, small = true) { shareLast() }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(10) })
+        bottomBar.addView(resultRow, lp(8))
+
+        frame.addView(bottomBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+        setContentView(frame)
         renderList()
     }
 
+    // ---------- preview (with sound) ----------
     private fun previewTransition() {
         val styles = TStyle.values()
         // play the real transitions (their styles and your texts) in order, exactly like the merge will
@@ -2107,17 +2679,72 @@ class MainActivity : ComponentActivity() {
             val picks = if (styleChoice == 0) styles.toList() else listOf(styles[styleChoice - 1])
             picks.forEachIndexed { i, st -> spots.add(Spot(st, labelFor(st, i + 2), SpotKind.CUT, holdS / 2, holdS / 2)) }
         }
-        preview.play(spots, inS, outS, colTop, colBottom)
+        playPreview(spots)
     }
 
     private fun previewIntro() {
         val st = if (styleChoice == 0) TStyle.BURST else TStyle.values()[styleChoice - 1]
         val text = normalizeLabel(introEdit.text.toString()).ifEmpty { "LET'S START!" }
-        preview.play(listOf(Spot(st, text, SpotKind.INTRO, 0f, max(holdS, 1.4f))), inS, outS, colTop, colBottom)
+        playPreview(listOf(Spot(st, text, SpotKind.INTRO, 0f, max(holdS, 1.4f))))
+    }
+
+    private fun playPreview(spots: List<Spot>) {
+        stopPlayer()
+        preview.stop()
+        preview.frameA = clips.firstOrNull()?.thumb
+        preview.frameB = clips.getOrNull(1)?.thumb
+        val tok = ++previewToken
+        if (!sfxOn) {
+            preview.play(spots, inS, outS, colTop, colBottom)
+            return
+        }
+        // sound on the same timeline the animation will run on
+        val events = ArrayList<SoundEvent>()
+        var acc = 0f
+        for (sp in spots) {
+            val t0 = if (sp.kind == SpotKind.INTRO) 0f else -(sp.coverBefore + inS) - 0.05f
+            val t1 = sp.coverAfter + outS + 0.3f
+            events.addAll(Fx.soundFor(sp, acc - t0, inS, outS))
+            acc += (t1 - t0)
+        }
+        val total = acc
+        val vol = sfxVol
+        val wav = File(cacheDir, "preview.wav").also { it.delete() }
+        Thread {
+            val ok = try { SfxWriter.write(wav, events, total + 0.5f, vol) } catch (e: Throwable) { false }
+            runOnUiThread {
+                if (tok != previewToken) return@runOnUiThread
+                if (ok) startPlayer(wav)
+                preview.play(spots, inS, outS, colTop, colBottom)
+            }
+        }.start()
+    }
+
+    private fun startPlayer(f: File) {
+        try {
+            val mp = MediaPlayer()
+            mp.setDataSource(f.absolutePath)
+            mp.prepare()
+            mp.setOnCompletionListener { m -> m.release(); if (player === m) player = null }
+            mp.start()
+            player = mp
+        } catch (e: Exception) {
+            // no sound in the preview is not worth an error
+        }
+    }
+
+    private fun stopPlayer() {
+        val p = player ?: return
+        player = null
+        try { p.stop() } catch (e: Exception) { }
+        try { p.release() } catch (e: Exception) { }
     }
 
     override fun onPause() {
+        previewToken++
         preview.stop()
+        stopPlayer()
+        saveSettings()
         super.onPause()
     }
 
@@ -2128,100 +2755,297 @@ class MainActivity : ComponentActivity() {
 
     private fun iconBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 18f
+        textSize = 17f
         setTextColor(GRAY)
         gravity = Gravity.CENTER
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setPadding(dp(14), dp(10), dp(12), dp(10))
         setOnClickListener { onClick() }
+    }
+
+    // ---------- clip list ----------
+    private fun emptyState(): TextView = TextView(this).apply {
+        text = "+\nTap to add your clips"
+        textSize = 15f
+        setTextColor(GRAY)
+        gravity = Gravity.CENTER
+        setPadding(dp(16), dp(30), dp(16), dp(30))
+        background = GradientDrawable().apply {
+            setColor(0x00000000)
+            cornerRadius = dp(14).toFloat()
+            setStroke(dp(2), STROKE, dp(8).toFloat(), dp(6).toFloat())
+        }
+        setOnClickListener { picker.launch(arrayOf("video/*")) }
+    }
+
+    private fun thumbView(c: Clip, i: Int): FrameLayout {
+        val f = FrameLayout(this).apply {
+            background = rounded(FIELD, 8)
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(8).toFloat())
+                }
+            }
+        }
+        val bmp = c.thumb
+        if (bmp != null) {
+            f.addView(
+                ImageView(this).apply { setImageBitmap(bmp); scaleType = ImageView.ScaleType.CENTER_CROP },
+                FrameLayout.LayoutParams(MATCH, MATCH)
+            )
+        } else {
+            f.addView(
+                TextView(this).apply { text = "▶"; setTextColor(GRAY); gravity = Gravity.CENTER; textSize = 16f },
+                FrameLayout.LayoutParams(MATCH, MATCH)
+            )
+        }
+        f.addView(
+            TextView(this).apply {
+                text = "%02d".format(i + 1); textSize = 11f; typeface = titleFace
+                setTextColor(ACCENT_INK); background = rounded(ACCENT, 6)
+                setPadding(dp(5), dp(1), dp(5), dp(1))
+            },
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.START or Gravity.TOP).apply { setMargins(dp(4), dp(4), 0, 0) }
+        )
+        return f
+    }
+
+    private fun junction(i: Int, c: Clip): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        fun stem() = View(this).apply { setBackgroundColor(STROKE) }
+        box.addView(stem(), LinearLayout.LayoutParams(dp(2), dp(8)))
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        if (c.transAfter) {
+            val shown = normalizeLabel(c.transText ?: "")
+                .ifEmpty { labelFor(TStyle.BARS, autoRound(i)) }
+                .replace("|", "  ›  ")
+            row.addView(TextView(this).apply {
+                text = "⚡  $shown  ✎"
+                textSize = 13f; typeface = titleFace; letterSpacing = 0.05f
+                setTextColor(ACCENT)
+                background = rounded(0x22FFD23F, 16, 0x66FFD23F)
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                setOnClickListener { editTransition(i) }
+            })
+            row.addView(TextView(this).apply {
+                text = "OFF"; textSize = 11f; typeface = titleFace; letterSpacing = 0.08f
+                setTextColor(GRAY); background = rounded(FIELD, 14, STROKE)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener { tick(this); c.transAfter = false; renderList() }
+            }, LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) })
+        } else {
+            row.addView(TextView(this).apply {
+                text = "+  ADD TRANSITION"
+                textSize = 12f; typeface = titleFace; letterSpacing = 0.08f
+                setTextColor(GRAY)
+                background = GradientDrawable().apply {
+                    setColor(0x00000000); cornerRadius = dp(16).toFloat()
+                    setStroke(dp(1), STROKE, dp(5).toFloat(), dp(4).toFloat())
+                }
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                setOnClickListener { tick(this); c.transAfter = true; renderList() }
+            })
+        }
+        box.addView(row)
+        box.addView(stem(), LinearLayout.LayoutParams(dp(2), dp(8)))
+        return box
+    }
+
+    private fun editTransition(i: Int) {
+        val c = clips.getOrNull(i) ?: return
+        val et = textField(c.transText ?: "ROUND ${autoRound(i)} | FIGHT!", "e.g. ROUND 2 | FIGHT!")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        box.addView(TextView(this).apply {
+            text = "Use | to split into words that hit one after another."
+            textSize = 13f; setTextColor(GRAY)
+        })
+        box.addView(et, lp(10))
+        AlertDialog.Builder(this)
+            .setTitle("Transition text")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val t = et.text.toString()
+                c.transText = if (t.isBlank()) null else t
+                renderList()
+            }
+            .setNeutralButton("Auto") { _, _ -> c.transText = null; renderList() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun updateSummary() {
+        if (!::summary.isInitialized) return
+        val n = clips.size
+        summary.text = when {
+            n == 0 -> "Add at least 2 clips to merge"
+            n == 1 -> "1 clip  ·  add one more to merge"
+            else -> {
+                val f = clips.first()
+                "$n clips  ·  ${fmt(clips.sumOf { it.durMs })} total" +
+                    (if (f.vw > 0) "  ·  ${f.vw}×${f.vh}" else "")
+            }
+        }
     }
 
     private fun renderList() {
         listBox.removeAllViews()
+        updateSummary()
         if (clips.isEmpty()) {
-            listBox.addView(TextView(this).apply {
-                text = "No clips yet. Tap Add videos."
-                textSize = 14f
-                setTextColor(GRAY)
-                gravity = Gravity.CENTER
-                setPadding(0, dp(18), 0, dp(18))
-            }, lp())
+            listBox.addView(emptyState(), lp())
             return
         }
         clips.forEachIndexed { i, c ->
+            val block = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                background = rounded(CARD, 14)
-                setPadding(dp(14), dp(8), dp(4), dp(8))
+                background = rounded(CARD, 14, STROKE)
+                setPadding(dp(2), dp(8), dp(4), dp(8))
             }
-            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val handle = TextView(this).apply {
+                text = "≡"; textSize = 26f; setTextColor(GRAY); gravity = Gravity.CENTER
+                setPadding(dp(12), dp(6), dp(10), dp(6))
+            }
+            row.addView(handle)
+            row.addView(thumbView(c, i), LinearLayout.LayoutParams(dp(80), dp(46)))
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), 0, dp(4), 0)
+            }
             info.addView(TextView(this).apply {
-                text = "${i + 1}.  ${c.name}"
-                textSize = 15f
-                setTextColor(INK)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
+                text = c.name; textSize = 14f; setTextColor(INK)
+                maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
             })
             info.addView(TextView(this).apply {
-                text = fmt(c.durMs)
-                textSize = 12f
-                setTextColor(GRAY)
+                text = fmt(c.durMs) + (if (c.vw > 0) "  ·  ${c.vw}×${c.vh}" else "")
+                textSize = 12f; setTextColor(GRAY)
             })
-            row.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(iconBtn("▲") { move(i, -1) })
-            row.addView(iconBtn("▼") { move(i, 1) })
+            row.addView(info, LinearLayout.LayoutParams(0, WRAP, 1f))
             row.addView(iconBtn("✕") { remove(i) })
-            listBox.addView(row, lp(if (i == 0) 0 else 0))
-
-            if (i < clips.size - 1) {
-                val on = c.transAfter
-                val chip = TextView(this).apply {
-                    text = if (on) "✦  Transition here  (tap to remove)" else "+  Add transition here"
-                    textSize = 13f
-                    setTextColor(if (on) ACCENT else GRAY)
-                    gravity = Gravity.CENTER
-                    background = rounded(if (on) 0xFFE3F0FF.toInt() else 0xFFE5E7EB.toInt(), 18)
-                    setPadding(dp(14), dp(8), dp(14), dp(8))
-                    setOnClickListener { c.transAfter = !c.transAfter; renderList() }
-                }
-                val clp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    topMargin = dp(6)
-                    bottomMargin = dp(6)
-                }
-                listBox.addView(chip, clp)
-                if (on) {
-                    val et = textField("ROUND ${autoRound(i)} | FIGHT!", "Transition text (use | for two words)")
-                    et.setText(c.transText ?: "ROUND ${autoRound(i)} | FIGHT!")
-                    et.addTextChangedListener(object : TextWatcher {
-                        override fun beforeTextChanged(s: CharSequence?, st: Int, cnt: Int, aft: Int) {}
-                        override fun onTextChanged(s: CharSequence?, st: Int, bef: Int, cnt: Int) {}
-                        override fun afterTextChanged(e: Editable?) {
-                            val txt = e?.toString().orEmpty()
-                            c.transText = if (txt.isBlank()) null else txt
-                        }
-                    })
-                    listBox.addView(et, LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(6) })
-                }
-            } else {
-                listBox.addView(View(this), LinearLayout.LayoutParams(1, dp(4)))
-            }
+            block.addView(row, lp())
+            attachDrag(handle, block, row, i)
+            if (i < clips.size - 1) block.addView(junction(i, c), lp())
+            else block.addView(View(this), LinearLayout.LayoutParams(1, dp(6)))
+            listBox.addView(block, lp())
         }
     }
 
-    private fun move(i: Int, delta: Int) {
-        val to = i + delta
-        if (i !in clips.indices || to !in clips.indices) return
-        clips.add(to, clips.removeAt(i))
-        renderList()
+    // ---------- drag to reorder ----------
+    private var dragRaw = 0f
+    private var dragStep: ((Float) -> Unit)? = null
+    private val autoScroll = object : Runnable {
+        override fun run() {
+            val cb = dragStep ?: return
+            val sl = IntArray(2)
+            val bl = IntArray(2)
+            scroll.getLocationOnScreen(sl)
+            bottomBar.getLocationOnScreen(bl)
+            val topEdge = sl[1] + dp(80)
+            val bottomEdge = bl[1] - dp(60)
+            var dy = 0
+            if (dragRaw < topEdge) dy = -dp(9) else if (dragRaw > bottomEdge) dy = dp(9)
+            if (dy != 0) {
+                val before = scroll.scrollY
+                scroll.scrollBy(0, dy)
+                val moved = scroll.scrollY - before
+                if (moved != 0) cb(moved.toFloat())
+            }
+            handler.postDelayed(this, 16)
+        }
+    }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun attachDrag(handle: View, block: View, row: View, startIndex: Int) {
+        var cur = startIndex
+        var top = 0f
+        var lastRaw = 0f
+
+        fun trySwap() {
+            val h = block.height.toFloat()
+            val center = top + block.translationY + h / 2f
+            if (cur > 0) {
+                val prev = listBox.getChildAt(cur - 1)
+                val prevTop = top - prev.height
+                if (center < prevTop + prev.height / 2f) {
+                    block.translationY += top - prevTop
+                    top = prevTop
+                    prev.translationY = -h
+                    prev.animate().translationY(0f).setDuration(120).start()
+                    clips.add(cur - 1, clips.removeAt(cur))
+                    listBox.removeView(block)
+                    listBox.addView(block, cur - 1)
+                    cur--
+                    return
+                }
+            }
+            if (cur < clips.size - 1) {
+                val next = listBox.getChildAt(cur + 1)
+                val nextTop = top + h
+                if (center > nextTop + next.height / 2f) {
+                    block.translationY -= next.height.toFloat()
+                    top += next.height
+                    next.translationY = h
+                    next.animate().translationY(0f).setDuration(120).start()
+                    clips.add(cur + 1, clips.removeAt(cur))
+                    listBox.removeView(block)
+                    listBox.addView(block, cur + 1)
+                    cur++
+                }
+            }
+        }
+
+        handle.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    cur = listBox.indexOfChild(block)
+                    top = block.top.toFloat()
+                    lastRaw = e.rawY
+                    dragRaw = e.rawY
+                    row.elevation = dp(10).toFloat()
+                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    dragStep = { moved -> block.translationY += moved; trySwap() }
+                    handler.post(autoScroll)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = e.rawY - lastRaw
+                    lastRaw = e.rawY
+                    dragRaw = e.rawY
+                    block.translationY += dy
+                    trySwap()
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(autoScroll)
+                    dragStep = null
+                    block.animate().translationY(0f).setDuration(140).withEndAction { renderList() }.start()
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun remove(i: Int) {
         if (i !in clips.indices) return
-        clips.removeAt(i)
+        val c = clips.removeAt(i)
+        removed = Pair(i, c)
+        renderList()
+        undoText.text = "Removed “${c.name}”"
+        undoBar.visibility = View.VISIBLE
+        handler.removeCallbacks(hideUndo)
+        handler.postDelayed(hideUndo, 5000)
+    }
+
+    private fun undoRemove() {
+        val r = removed ?: return
+        removed = null
+        clips.add(min(r.first, clips.size), r.second)
+        handler.removeCallbacks(hideUndo)
+        undoBar.visibility = View.GONE
         renderList()
     }
 
@@ -2244,6 +3068,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Background: picture size and a small thumbnail for the list and the preview. */
+    private fun loadMeta(c: Clip) {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(this, c.uri)
+            var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toInt() ?: 0
+            var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toInt() ?: 0
+            val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toInt() ?: 0
+            if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
+            c.vw = w
+            c.vh = h
+            val atUs = min(c.durMs * 100L, 1_000_000L)
+            val dh = 270
+            val dw = if (w > 0 && h > 0) (dh.toFloat() * w / h).toInt().coerceIn(96, 960) else 480
+            val scaled: Bitmap? = try {
+                r.getScaledFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, dw, dh)
+            } catch (e: Exception) {
+                null
+            }
+            c.thumb = scaled ?: r.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (e: Exception) {
+            // a clip without a thumbnail still merges fine
+        } finally {
+            r.release()
+        }
+    }
+
     /** Output size = first clip's size (rotation-aware), forced to even numbers. */
     private fun targetSize(uri: Uri): Pair<Int, Int> {
         val r = MediaMetadataRetriever()
@@ -2261,12 +3112,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun diag(): String {
-        if (overlays.isEmpty()) return ""
-        return "\nTransition check: spots=${overlays.size}, calls=${overlays.sumOf { it.calls }}, drawn=${overlays.sumOf { it.drawn }}, filled=${fillStats.filled}, longest source gap=${fillStats.maxGapMs}ms"
+    // ---------- merge ----------
+    private fun setStatus(s: String) {
+        status.text = s
+        status.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
     }
 
-    // ---------- merge ----------
+    private fun setBusy(b: Boolean) {
+        mergeBtn.visibility = if (b) View.GONE else View.VISIBLE
+        cancelBtn.visibility = if (b) View.VISIBLE else View.GONE
+        progressBar.visibility = if (b) View.VISIBLE else View.GONE
+        if (b) {
+            resultRow.visibility = View.GONE
+            undoBar.visibility = View.GONE
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun cancelExport() {
+        exportToken++
+        handler.removeCallbacksAndMessages(null)
+        transformer?.cancel()
+        curSfx?.delete()
+        curSfx = null
+        setBusy(false)
+        setStatus("Cancelled")
+    }
+
     private fun merge() {
         overlays = emptyList()
         if (clips.size < 2) {
@@ -2287,12 +3161,12 @@ class MainActivity : ComponentActivity() {
             val custom = normalizeLabel(clips[i].transText ?: "")
             junction[i] = Spot(st, custom.ifEmpty { labelFor(st, autoRound(i)) }, SpotKind.CUT, holdS / 2, holdS / 2)
         }
-        val introText = normalizeLabel(introEdit.text.toString()).ifEmpty { "LET'S START!" }
-        val outroText = normalizeLabel(outroEdit.text.toString()).ifEmpty { "IT'S FINISHED!" }
+        val introT = normalizeLabel(introEdit.text.toString()).ifEmpty { "LET'S START!" }
+        val outroT = normalizeLabel(outroEdit.text.toString()).ifEmpty { "IT'S FINISHED!" }
         val introStyle = if (styleChoice == 0) TStyle.BURST else styles[styleChoice - 1]
         val outroStyle = if (styleChoice == 0) TStyle.BARS else styles[styleChoice - 1]
-        val introSpot = if (introOn) Spot(introStyle, introText, SpotKind.INTRO, 0f, max(holdS, 1.4f)) else null
-        val outroSpot = if (outroOn) Spot(outroStyle, outroText, SpotKind.OUTRO, max(holdS * 1.2f, 1.8f), 0f) else null
+        val introSpot = if (introOn) Spot(introStyle, introT, SpotKind.INTRO, 0f, max(holdS, 1.4f)) else null
+        val outroSpot = if (outroOn) Spot(outroStyle, outroT, SpotKind.OUTRO, max(holdS * 1.2f, 1.8f), 0f) else null
 
         val made = mutableListOf<TransitionOverlay>()
         fillStats = FillStats()
@@ -2340,9 +3214,11 @@ class MainActivity : ComponentActivity() {
         val totalS = acc
         val vol = sfxVol
 
-        mergeBtn.isEnabled = false
+        setBusy(true)
+        progressBar.progress = 0
+        val tok = ++exportToken
         if (sfxOn && durationsOk && events.isNotEmpty()) {
-            status.text = "Making sounds…"
+            setStatus("Making sounds…")
             val wav = File(cacheDir, "sfx.wav").also { it.delete() }
             Thread {
                 val ok = try {
@@ -2350,7 +3226,10 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Throwable) {
                     false
                 }
-                runOnUiThread { startExport(items, if (ok) wav else null) }
+                runOnUiThread {
+                    if (tok != exportToken) { wav.delete(); return@runOnUiThread }
+                    startExport(items, if (ok) wav else null)
+                }
             }.start()
         } else {
             startExport(items, null)
@@ -2358,6 +3237,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startExport(items: List<EditedMediaItem>, sfx: File?) {
+        curSfx = sfx
         val sequences = mutableListOf(EditedMediaItemSequence(items))
         if (sfx != null) {
             val sfxItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(sfx))).build()
@@ -2366,7 +3246,7 @@ class MainActivity : ComponentActivity() {
         val composition = Composition.Builder(sequences).build()
         val out = File(cacheDir, "merged.mp4").also { it.delete() }
 
-        status.text = "Merging… 0%"
+        setStatus("Merging… 0%")
 
         val t = Transformer.Builder(this)
             .setVideoMimeType(MimeTypes.VIDEO_H264)
@@ -2374,7 +3254,8 @@ class MainActivity : ComponentActivity() {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     handler.removeCallbacksAndMessages(null)
                     sfx?.delete()
-                    status.text = "Saving…"
+                    progressBar.progress = 100
+                    setStatus("Saving…")
                     saveToMovies(out)
                 }
 
@@ -2385,8 +3266,8 @@ class MainActivity : ComponentActivity() {
                 ) {
                     handler.removeCallbacksAndMessages(null)
                     sfx?.delete()
-                    mergeBtn.isEnabled = true
-                    status.text = "Failed: ${exportException.message}"
+                    setBusy(false)
+                    setStatus("Failed: ${exportException.message}")
                 }
             })
             .build()
@@ -2397,7 +3278,8 @@ class MainActivity : ComponentActivity() {
         val poll = object : Runnable {
             override fun run() {
                 if (t.getProgress(holder) != Transformer.PROGRESS_STATE_NOT_STARTED) {
-                    status.text = "Merging… ${holder.progress}%"
+                    progressBar.progress = holder.progress
+                    setStatus("Merging… ${holder.progress}%")
                 }
                 handler.postDelayed(this, 500)
             }
@@ -2419,22 +3301,46 @@ class MainActivity : ComponentActivity() {
                 }
                 file.delete()
                 runOnUiThread {
-                    mergeBtn.isEnabled = true
-                    status.text = "Done. Saved to Movies/VideoMerger" + diag()
+                    lastSaved = uri
+                    setBusy(false)
+                    setStatus("Done. Saved to Movies/VideoMerger")
+                    resultRow.visibility = View.VISIBLE
                     overlays.forEach { it.freeFrames() }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    mergeBtn.isEnabled = true
-                    status.text = "Save failed: ${e.message}"
+                    setBusy(false)
+                    setStatus("Save failed: ${e.message}")
                 }
             }
         }.start()
     }
 
+    private fun playLast() {
+        val u = lastSaved ?: return
+        val i = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(u, "video/mp4")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try { startActivity(i) } catch (e: Exception) {
+            Toast.makeText(this, "No video player found", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareLast() {
+        val u = lastSaved ?: return
+        val i = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, u)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(i, "Share video"))
+    }
+
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         transformer?.cancel()
+        stopPlayer()
         super.onDestroy()
     }
 }
