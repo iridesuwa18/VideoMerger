@@ -1,0 +1,36 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Arrange project folders
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/example/videomerger
+          mkdir -p app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-anydpi
+          mkdir -p app/src/main/assets/fonts
+          cp app.build.gradle.kts app/build.gradle.kts
+          cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp strings.xml app/src/main/res/values/strings.xml
+          cp ic_launcher.xml app/src/main/res/mipmap-anydpi/ic_launcher.xml
+          cp ic_launcher_bg.xml app/src/main/res/drawable/ic_launcher_bg.xml
+          cp ic_launcher_fg.xml app/src/main/res/drawable/ic_launcher_fg.xml
+          cp anton.ttf app/src/main/assets/fonts/anton.ttf
+          cp MainActivity.kt app/src/main/java/com/example/videomerger/MainActivity.kt
+          find app -type f
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-merger-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
