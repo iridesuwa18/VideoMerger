@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -31,6 +32,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -63,9 +65,17 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.google.common.collect.ImmutableList
 import java.io.File
+import java.io.OutputStream
 import java.util.concurrent.Executor
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.tanh
 
 /** Saturation/value square for the colour picker. */
 class SatValView(ctx: Context) : View(ctx) {
@@ -110,119 +120,838 @@ class SatValView(ctx: Context) : View(ctx) {
     }
 }
 
+enum class TStyle { BARS, SPLIT, BLINDS, BURST }
+enum class SpotKind { CUT, INTRO, OUTRO }
+enum class SoundKind { SWISH, RIFFLE, THUMP, TICK, CHIME }
+
+/** One moving piece of a transition (a bar, a half, a slab, a circle) with its stagger and stereo position. */
+class Elem(val inFrac: Float, val outFrac: Float, val pan: Float)
+
 /**
- * Sports-style transition for ONE clip. Draws the tail of the junction after this clip
- * (atEnd) and/or the head of the junction before it (atStart).
- *
- * Timeline around a cut (t = 0 is the cut, always hidden under full cover):
- *   [-(hold/2 + inS) .. -hold/2]  bars slide IN (5 from the top, then 5 from the bottom)
- *   [-hold/2 .. +hold/2]          screen fully covered
- *   [+hold/2 .. +hold/2 + outS]   bars slide back OUT the way they came, revealing the next clip
- *
- * The bitmap is exactly the output video size so it fills the whole frame.
- * Times are measured from the first frame this overlay sees, so it works whether the
- * exporter reports clip-relative or timeline timestamps.
+ * One transition "moment". coverBefore / coverAfter = seconds of full cover before / after the cut
+ * (t = 0 is the cut). INTRO has no bars-in phase (it starts covered), OUTRO has no bars-out phase
+ * (it stays covered until the video ends).
  */
-class BarsTransitionOverlay(
+class Spot(
+    val style: TStyle,
+    val label: String,
+    val kind: SpotKind,
+    val coverBefore: Float,
+    val coverAfter: Float
+)
+
+class SoundEvent(
+    var timeS: Float,
+    val kind: SoundKind,
+    val durS: Float,
+    val pan: Float,
+    val gain: Float,
+    val a: Float = 0f,
+    val b: Float = 1f,
+    val c: Float = 0.28f
+)
+
+object Fx {
+    const val TEXT_DELAY = 0.05f
+    const val LETTER_STEP = 0.04f
+    const val SLAM = 0.24f
+    const val EXIT = 0.3f
+
+    fun elems(style: TStyle): List<Elem> = when (style) {
+        TStyle.BARS -> (0 until 10).map { k ->
+            val d = (if (k % 2 == 0) 0f else 0.25f) + (k / 2) * 0.075f
+            Elem(d, d, -0.8f + 1.6f * k / 9f)
+        }
+        // back halves arrive first / leave last, front halves the opposite
+        TStyle.SPLIT -> listOf(
+            Elem(0f, 0.25f, -0.6f), Elem(0.04f, 0.29f, 0.6f),
+            Elem(0.25f, 0f, -0.35f), Elem(0.29f, 0.04f, 0.35f)
+        )
+        TStyle.BLINDS -> (0 until 6).map { i ->
+            Elem(i * 0.11f, i * 0.11f, if (i % 2 == 0) -0.7f else 0.7f)
+        }
+        // outer ring first in / last out, inner disc the opposite
+        TStyle.BURST -> listOf(Elem(0f, 0.25f, -0.2f), Elem(0.25f, 0f, 0.2f))
+    }
+
+    /** All sound cues for one transition moment. cutT = time of the cut on the final timeline. */
+    fun soundFor(sp: Spot, cutT: Float, inS: Float, outS: Float): List<SoundEvent> {
+        val ev = ArrayList<SoundEvent>()
+        val el = elems(sp.style)
+        val inBar = 0.45f * inS
+        val outBar = 0.45f * outS
+        val coverStart = if (sp.kind == SpotKind.INTRO) cutT else cutT - sp.coverBefore
+
+        if (sp.kind != SpotKind.INTRO) {
+            val inStart = cutT - sp.coverBefore - inS
+            val d = inBar.coerceIn(0.16f, 0.45f)
+            for (e in el) {
+                val st = inStart + e.inFrac * inS + (inBar - d)
+                ev.add(SoundEvent(st, SoundKind.SWISH, d, e.pan, 0.55f, a = 1f, b = 1f))
+                ev.add(SoundEvent(st + 0.02f, SoundKind.RIFFLE, d, e.pan, 0.5f, a = 9f))
+                ev.add(SoundEvent(st + d, SoundKind.TICK, 0.04f, e.pan, 0.3f, a = 0.6f))
+            }
+        }
+
+        // impact when everything has landed
+        ev.add(SoundEvent(coverStart, SoundKind.THUMP, 0.55f, 0f, 0.8f))
+        ev.add(SoundEvent(coverStart, SoundKind.SWISH, 0.5f, 0f, 0.3f, a = 0f, b = 0.7f, c = 0.1f))
+        if (sp.kind == SpotKind.INTRO) {
+            for (j in 0 until 6) {
+                ev.add(SoundEvent(coverStart + 0.05f * j, SoundKind.TICK, 0.04f, -0.8f + 0.32f * j, 0.22f, a = 3f))
+            }
+        }
+
+        // one soft keyboard-tap per letter, spread left to right
+        val label = sp.label
+        for (i in label.indices) {
+            if (label[i] == ' ') continue
+            val tk = coverStart + Fx.TEXT_DELAY + i * Fx.LETTER_STEP + Fx.SLAM * 0.55f
+            val pan = -0.6f + 1.2f * i / max(1, label.length - 1)
+            ev.add(SoundEvent(tk, SoundKind.TICK, 0.04f, pan, 0.5f, a = 1f + 0.03f * (i % 5)))
+        }
+
+        if (sp.kind == SpotKind.OUTRO) {
+            ev.add(SoundEvent(coverStart + 0.45f, SoundKind.CHIME, 1.3f, -0.15f, 0.28f, a = 987.8f))
+            ev.add(SoundEvent(coverStart + 0.58f, SoundKind.CHIME, 1.2f, 0.15f, 0.2f, a = 1480f))
+        } else {
+            val outStart = cutT + sp.coverAfter
+            val d = outBar.coerceIn(0.16f, 0.45f)
+            ev.add(SoundEvent(outStart - 0.12f, SoundKind.SWISH, 0.45f, 0f, 0.45f, a = 1f, b = 1.3f, c = 0.12f))
+            for (e in el) {
+                val st = outStart + e.outFrac * outS
+                ev.add(SoundEvent(st, SoundKind.SWISH, d, e.pan, 0.5f, a = 0f, b = 1.15f))
+                ev.add(SoundEvent(st, SoundKind.RIFFLE, d, e.pan, 0.45f, a = 8f))
+            }
+        }
+        for (e in ev) if (e.timeS < 0f) e.timeS = 0f
+        return ev
+    }
+}
+
+/** Tiny synth: every sound is generated from noise / sine waves, so no audio files are needed. */
+object Synth {
+    const val SR = 44100
+    private const val TWO_PI = 6.2831855f
+    private const val HALF_PI = 1.5707964f
+
+    private fun gains(pan: Float): FloatArray {
+        val a = (pan.coerceIn(-1f, 1f) + 1f) * 0.7853982f
+        return floatArrayOf(cos(a), sin(a))
+    }
+
+    fun render(ev: SoundEvent): FloatArray = when (ev.kind) {
+        SoundKind.SWISH -> swish(ev)
+        SoundKind.RIFFLE -> riffle(ev)
+        SoundKind.THUMP -> thump(ev)
+        SoundKind.TICK -> tick(ev)
+        SoundKind.CHIME -> chime(ev)
+    }
+
+    /** Soft band-passed noise that sweeps up (a=1) or down (a=0): paper / cloth sliding by. */
+    private fun swish(ev: SoundEvent): FloatArray {
+        val n = max(64, (ev.durS * SR).toInt())
+        val out = FloatArray(n * 2)
+        val rnd = java.util.Random((ev.timeS * 1000f).toLong() + 7919L * ev.kind.ordinal)
+        val g = gains(ev.pan)
+        val up = ev.a > 0.5f
+        val attack = if (up) 0.72f else 0.25f
+        var y1 = 0f
+        var y2 = 0f
+        for (i in 0 until n) {
+            val p = i / (n - 1f)
+            val q = if (up) p else 1f - p
+            val fHi = (1800f + 4200f * q) * ev.b
+            val fLo = fHi * ev.c
+            val aH = 1f - exp(-TWO_PI * fHi / SR)
+            val aL = 1f - exp(-TWO_PI * fLo / SR)
+            val x = rnd.nextFloat() * 2f - 1f
+            y1 += aH * (x - y1)
+            y2 += aL * (x - y2)
+            val env = if (p < attack) {
+                val u = sin(p / attack * HALF_PI)
+                u * u
+            } else {
+                val u = cos((p - attack) / (1f - attack) * HALF_PI)
+                u * u
+            }
+            val s = (y1 - y2) * 3.2f * env * ev.gain
+            out[i * 2] = s * g[0]
+            out[i * 2 + 1] = s * g[1]
+        }
+        return out
+    }
+
+    /** A burst of tiny card-flick grains that gets denser: the "shuffling" texture. */
+    private fun riffle(ev: SoundEvent): FloatArray {
+        val count = max(3, ev.a.toInt())
+        val gl = (0.016f * SR).toInt()
+        val n = (ev.durS * SR).toInt() + gl + 8
+        val out = FloatArray(n * 2)
+        val rnd = java.util.Random((ev.timeS * 1000f).toLong() * 31L + 17L)
+        for (j in 0 until count) {
+            val u = j / (count - 1f)
+            val pos = (ev.durS * 0.92f * u.pow(1.3f) * SR).toInt()
+            val amp = (0.35f + 0.65f * rnd.nextFloat()) * ev.gain
+            val pan = (ev.pan + (rnd.nextFloat() - 0.5f) * 0.6f).coerceIn(-1f, 1f)
+            val g = gains(pan)
+            var lp = 0f
+            for (k in 0 until gl) {
+                val x = rnd.nextFloat() * 2f - 1f
+                lp += 0.22f * (x - lp)
+                val hp = x - lp
+                val s = hp * exp(-k / (gl * 0.22f)) * amp
+                val idx = (pos + k) * 2
+                if (idx + 1 < out.size) {
+                    out[idx] += s * g[0]
+                    out[idx + 1] += s * g[1]
+                }
+            }
+        }
+        return out
+    }
+
+    /** Soft low "thud" with a tiny click on top. */
+    private fun thump(ev: SoundEvent): FloatArray {
+        val n = max(64, (ev.durS * SR).toInt())
+        val out = FloatArray(n * 2)
+        val rnd = java.util.Random(99L + (ev.timeS * 1000f).toLong())
+        val g = gains(ev.pan)
+        var ph = 0f
+        var lp = 0f
+        for (i in 0 until n) {
+            val ts = i / SR.toFloat()
+            val f = 46f + 95f * exp(-ts * 15f)
+            ph += TWO_PI * f / SR
+            val body = sin(ph) * exp(-ts * 8f)
+            lp += 0.08f * ((rnd.nextFloat() * 2f - 1f) - lp)
+            val click = lp * exp(-ts * 260f) * 1.6f
+            val s = (body + click) * ev.gain
+            out[i * 2] = s * g[0]
+            out[i * 2 + 1] = s * g[1]
+        }
+        return out
+    }
+
+    /** Crisp little keyboard-style tap. a = pitch multiplier. */
+    private fun tick(ev: SoundEvent): FloatArray {
+        val n = max(64, (ev.durS * SR).toInt())
+        val out = FloatArray(n * 2)
+        val rnd = java.util.Random(5L + (ev.timeS * 1000f).toLong())
+        val g = gains(ev.pan)
+        val pitch = if (ev.a > 0f) ev.a else 1f
+        var lp = 0f
+        for (i in 0 until n) {
+            val ts = i / SR.toFloat()
+            val x = rnd.nextFloat() * 2f - 1f
+            lp += 0.3f * (x - lp)
+            val hp = x - lp
+            val s = (hp * exp(-ts * 700f) * 0.9f +
+                sin(TWO_PI * 2300f * pitch * ts) * exp(-ts * 520f) * 0.35f) * ev.gain
+            out[i * 2] = s * g[0]
+            out[i * 2 + 1] = s * g[1]
+        }
+        return out
+    }
+
+    /** Soft bell for the outro. a = frequency in Hz. */
+    private fun chime(ev: SoundEvent): FloatArray {
+        val n = max(64, (ev.durS * SR).toInt())
+        val out = FloatArray(n * 2)
+        val g = gains(ev.pan)
+        val f = if (ev.a > 0f) ev.a else 880f
+        for (i in 0 until n) {
+            val ts = i / SR.toFloat()
+            val att = 1f - exp(-ts * 180f)
+            val tone = sin(TWO_PI * f * ts) +
+                0.35f * sin(TWO_PI * f * 2.01f * ts) * exp(-ts * 2f) +
+                0.15f * sin(TWO_PI * f * 3.02f * ts) * exp(-ts * 4f)
+            val s = tone * exp(-ts * 3.2f) * att * ev.gain
+            out[i * 2] = s * g[0]
+            out[i * 2 + 1] = s * g[1]
+        }
+        return out
+    }
+}
+
+/** Mixes all cues into one stereo 16-bit WAV, streaming it to disk in chunks to keep memory low. */
+object SfxWriter {
+    private class Group(var start: Float, var end: Float, val evs: ArrayList<SoundEvent>)
+
+    fun write(file: File, events: List<SoundEvent>, totalS: Float, volume: Float): Boolean {
+        val sr = Synth.SR
+        // keep the WAV a hair shorter than the video so it never extends the output
+        val totalFrames = ((totalS - 0.25f) * sr).toInt()
+        if (totalFrames <= sr || events.isEmpty()) return false
+
+        val sorted = events.sortedBy { it.timeS }
+        val groups = ArrayList<Group>()
+        for (e in sorted) {
+            val last = groups.lastOrNull()
+            val endT = e.timeS + e.durS + 0.05f
+            if (last != null && e.timeS <= last.end) {
+                last.evs.add(e)
+                last.end = max(last.end, endT)
+            } else {
+                groups.add(Group(e.timeS, endT, arrayListOf(e)))
+            }
+        }
+
+        file.outputStream().buffered().use { os ->
+            os.write(header(totalFrames))
+            var pos = 0
+            for (g in groups) {
+                val gs = (g.start * sr).toInt()
+                val ge = min((g.end * sr).toInt(), totalFrames)
+                if (gs >= totalFrames || ge <= gs || gs < pos) continue
+                silence(os, gs - pos)
+                val buf = FloatArray((ge - gs) * 2)
+                for (e in g.evs) {
+                    val s = Synth.render(e)
+                    val off = ((e.timeS * sr).toInt() - gs) * 2
+                    for (j in s.indices) {
+                        val idx = off + j
+                        if (idx >= 0 && idx < buf.size) buf[idx] += s[j] * volume
+                    }
+                }
+                val bytes = ByteArray(buf.size * 2)
+                for (i in buf.indices) {
+                    val v = (tanh(buf[i] * 0.95f) * 32767f).toInt()
+                    bytes[i * 2] = (v and 0xFF).toByte()
+                    bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+                }
+                os.write(bytes)
+                pos = ge
+            }
+            silence(os, totalFrames - pos)
+        }
+        return true
+    }
+
+    private fun header(frames: Int): ByteArray {
+        val dataSize = frames * 4
+        val b = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put("RIFF".toByteArray())
+        b.putInt(36 + dataSize)
+        b.put("WAVE".toByteArray())
+        b.put("fmt ".toByteArray())
+        b.putInt(16)
+        b.putShort(1.toShort())
+        b.putShort(2.toShort())
+        b.putInt(Synth.SR)
+        b.putInt(Synth.SR * 4)
+        b.putShort(4.toShort())
+        b.putShort(16.toShort())
+        b.put("data".toByteArray())
+        b.putInt(dataSize)
+        return b.array()
+    }
+
+    private fun silence(os: OutputStream, frames: Int) {
+        var left = frames.toLong() * 4L
+        val zeros = ByteArray(32768)
+        while (left > 0) {
+            val k = min(left, zeros.size.toLong()).toInt()
+            os.write(zeros, 0, k)
+            left -= k
+        }
+    }
+}
+
+/**
+ * Transition overlay for ONE clip: draws the head (junction before this clip, or the intro) and/or
+ * the tail (junction after it, or the outro). Four looks (bars / split / blinds / burst), each with
+ * depth shading, speed lines, an impact flash and a slam-in label.
+ *
+ * The bitmap is exactly the output video size so it fills the whole frame. Times are measured from
+ * the first frame this overlay sees, so it works whether the exporter reports clip-relative or
+ * timeline timestamps.
+ */
+class TransitionOverlay(
     videoW: Int,
     videoH: Int,
     private val inS: Float,
-    private val holdS: Float,
     private val outS: Float,
-    private val colorTop: Int,
-    private val colorBottom: Int,
+    private val colA: Int,
+    private val colB: Int,
     private val clipDurS: Float,
-    private val atStart: Boolean,
-    private val atEnd: Boolean
+    private val head: Spot?,
+    private val tail: Spot?
 ) : BitmapOverlay() {
 
-    // Each phase (in / out) is split the same way: gap between groups + 4 staggers + one bar's travel.
     private val inBar = 0.45f * inS
-    private val inStagger = 0.075f * inS
-    private val inGroupGap = 0.25f * inS
     private val outBar = 0.45f * outS
-    private val outStagger = 0.075f * outS
-    private val outGroupGap = 0.25f * outS
 
     private val bw = max(2, videoW)
     private val bh = max(2, videoH)
     private val empty: Bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-    private val frames = arrayOf(
-        Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888),
-        Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-    )
-    private val canvases = frames.map { Canvas(it) }
+    private var frames: Array<Bitmap>? = null
+    private var canvases: List<Canvas> = emptyList()
     private var flip = 0
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val path = Path()
+    private val clip = Path()
     private var firstPtUs = -1L
+
+    private val elBars = Fx.elems(TStyle.BARS)
+    private val elSplit = Fx.elems(TStyle.SPLIT)
+    private val elBlinds = Fx.elems(TStyle.BLINDS)
+    private val elBurst = Fx.elems(TStyle.BURST)
+
+    private fun mkText(st: Paint.Style) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
+        textSkewX = -0.22f
+        style = st
+        if (st == Paint.Style.STROKE) strokeJoin = Paint.Join.ROUND
+    }
+
+    private val tFill = mkText(Paint.Style.FILL)
+    private val tLine = mkText(Paint.Style.STROKE)
 
     // diagnostics
     @Volatile var calls = 0
     @Volatile var drawn = 0
 
+    fun freeFrames() {
+        frames = null
+        canvases = emptyList()
+    }
+
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         calls++
         if (firstPtUs < 0) firstPtUs = presentationTimeUs
         val local = (presentationTimeUs - firstPtUs) / 1_000_000f
-        val headEnd = holdS / 2 + outS + 0.3f
-        val tailStart = -(holdS / 2 + inS) - 0.05f
-        var t: Float? = null
-        if (atStart && local <= headEnd) t = local
-        if (t == null && atEnd) {
-            val te = local - clipDurS
-            if (te >= tailStart) t = te
+        var spot: Spot? = null
+        var t = 0f
+        if (head != null && local <= head.coverAfter + outS + 0.3f) {
+            spot = head
+            t = local
         }
-        if (t == null) return empty
+        if (spot == null && tail != null) {
+            val te = local - clipDurS
+            if (te >= -(tail.coverBefore + inS) - 0.05f) {
+                spot = tail
+                t = te
+            }
+        }
+        if (spot == null) {
+            // outside the transition windows: give the memory back
+            frames = null
+            canvases = emptyList()
+            return empty
+        }
         drawn++
+        var fr = frames
+        if (fr == null) {
+            fr = arrayOf(
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888),
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            )
+            frames = fr
+            canvases = fr.map { Canvas(it) }
+        }
         flip = 1 - flip
-        val bmp = frames[flip]
+        val bmp = fr[flip]
         bmp.eraseColor(Color.TRANSPARENT)
-        draw(canvases[flip], t)
+        draw(canvases[flip], t, spot)
         return bmp
     }
 
+    // ---------- helpers ----------
     private fun easeOut(p: Float): Float { val q = 1f - p; return 1f - q * q * q }
     private fun easeIn(p: Float): Float = p * p * (0.4f + 0.6f * p)
+    private fun easeOutBack(p: Float): Float { val q = p - 1f; return 1f + 2.70158f * q * q * q + 1.70158f * q * q }
 
-    private fun draw(c: Canvas, t: Float) {
+    private fun mix(a: Int, b: Int, f: Float): Int {
+        val r = Color.red(a) + ((Color.red(b) - Color.red(a)) * f).toInt()
+        val g = Color.green(a) + ((Color.green(b) - Color.green(a)) * f).toInt()
+        val bl = Color.blue(a) + ((Color.blue(b) - Color.blue(a)) * f).toInt()
+        return Color.rgb(r, g, bl)
+    }
+
+    /** 0 = fully covering, 1 = fully off screen. */
+    private fun awayOf(t: Float, inStart: Float, outStart: Float, e: Elem): Float {
+        val pin = ((t - (inStart + e.inFrac * inS)) / inBar).coerceIn(0f, 1f)
+        if (pin <= 0f) return 1f
+        val pout = ((t - (outStart + e.outFrac * outS)) / outBar).coerceIn(0f, 1f)
+        return ((1f - easeOut(pin)) + easeIn(pout)).coerceIn(0f, 1f)
+    }
+
+    /** Slanted band: x positions are measured at the vertical middle, leaning by s over the height h. */
+    private fun slantPoly(xl: Float, xr: Float, y0: Float, y1: Float, h: Float, s: Float, out: Path) {
+        out.reset()
+        out.moveTo(xl + s / 2f - s * y0 / h, y0)
+        out.lineTo(xr + s / 2f - s * y0 / h, y0)
+        out.lineTo(xr + s / 2f - s * y1 / h, y1)
+        out.lineTo(xl + s / 2f - s * y1 / h, y1)
+        out.close()
+    }
+
+    /** Horizontal slab that leans by s2; ya..yb is the band inside the slab y0..y1. */
+    private fun hBand(xl: Float, xr: Float, ya: Float, yb: Float, y0: Float, y1: Float, s2: Float, out: Path) {
+        val span = y1 - y0
+        val oa = s2 * (y1 - ya) / span
+        val ob = s2 * (y1 - yb) / span
+        out.reset()
+        out.moveTo(xl + oa, ya)
+        out.lineTo(xr + oa, ya)
+        out.lineTo(xr + ob, yb)
+        out.lineTo(xl + ob, yb)
+        out.close()
+    }
+
+    // ---------- main draw ----------
+    private fun draw(c: Canvas, t: Float, sp: Spot) {
+        val h = bh.toFloat()
+        val inStart = if (sp.kind == SpotKind.INTRO) -1000f else -sp.coverBefore - inS
+        val outStart = if (sp.kind == SpotKind.OUTRO) 1000f else sp.coverAfter
+        val cs = if (sp.kind == SpotKind.INTRO) 0f else -sp.coverBefore
+        val ce = if (sp.kind == SpotKind.OUTRO) 1000f else sp.coverAfter
+
+        when (sp.style) {
+            TStyle.BARS -> drawBars(c, t, inStart, outStart)
+            TStyle.SPLIT -> drawSplit(c, t, inStart, outStart, cs)
+            TStyle.BLINDS -> drawBlinds(c, t, inStart, outStart)
+            TStyle.BURST -> drawBurst(c, t, inStart, outStart)
+        }
+
+        if (sp.style != TStyle.BURST) {
+            val a = min((t - cs) / 0.15f, (ce - t) / 0.15f).coerceIn(0f, 1f)
+            speedLines(c, t, a, h * 0.21f)
+        }
+
+        // impact flash the moment everything has landed
+        val fp = (t - cs) / 0.25f
+        if (fp in 0f..1f) {
+            c.drawColor(Color.argb(((1f - fp) * (1f - fp) * 205f).toInt(), 255, 255, 255))
+        }
+
+        drawLabel(c, t, sp, cs, ce)
+    }
+
+    private fun speedLines(c: Canvas, t: Float, a: Float, s: Float) {
+        if (a <= 0f) return
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        paint.shader = null
+        for (i in 0 until 9) {
+            val spd = 0.30f + (i % 4) * 0.17f
+            var ph = (i * 0.211f + t * spd) % 1f
+            if (ph < 0f) ph += 1f
+            val x = ph * (w + 2f * s) - s
+            val lw = w * (0.0025f + (i % 3) * 0.0022f)
+            slantPoly(x, x + lw, 0f, h, h, s, path)
+            paint.color = Color.argb((60f * a).toInt(), 255, 255, 255)
+            c.drawPath(path, paint)
+        }
+    }
+
+    // ---------- BARS: 5 slanted bars from the top, 5 from the bottom ----------
+    private fun drawBars(c: Canvas, t: Float, inStart: Float, outStart: Float) {
         val w = bw.toFloat()
         val h = bh.toFloat()
         val s = h * 0.21f
         val sw = (w + s + 8f) / 10f
-        val inStart = -holdS / 2 - inS
-        val outStart = holdS / 2
-
+        val sh = h * 0.012f
         for (k in 0 until 10) {
-            val top = k % 2 == 0
-            val idx = k / 2
-            val pin = ((t - (inStart + (if (top) 0f else inGroupGap) + idx * inStagger)) / inBar).coerceIn(0f, 1f)
-            if (pin <= 0f) continue
-            val pout = ((t - (outStart + (if (top) 0f else outGroupGap) + idx * outStagger)) / outBar).coerceIn(0f, 1f)
-            // 0 = fully covering, 1 = fully off screen
-            val away = (1f - easeOut(pin)) + easeIn(pout)
+            val away = awayOf(t, inStart, outStart, elBars[k])
             if (away >= 1f) continue
-            // Slide along the bar's own axis: top bars go up-right, bottom bars go down-left,
-            // exactly the way each bar is leaning. away = 1 means fully off screen.
+            val top = k % 2 == 0
             val dir = if (top) 1f else -1f
             val dx = away * s * 1.02f * dir
             val dy = -away * h * 1.02f * dir
-
             val u0 = -s / 2 - 4f + k * sw - 1.5f
             val u1 = u0 + sw + 3f
-            path.reset()
-            path.moveTo(u0 + s / 2, 0f)
-            path.lineTo(u1 + s / 2, 0f)
-            path.lineTo(u1 - s / 2, h)
-            path.lineTo(u0 - s / 2, h)
-            path.close()
+            val base = if (top) colA else colB
 
-            paint.color = if (top) colorTop else colorBottom
             c.save()
             c.translate(dx, dy)
+            // soft shadow falling on the video beside the bar
+            slantPoly(u0 + sh * 2f, u1 + sh * 2f, 0f, h, h, s, path)
+            paint.color = Color.argb(34, 0, 0, 0)
+            c.drawPath(path, paint)
+            slantPoly(u0 + sh, u1 + sh, 0f, h, h, s, path)
+            paint.color = Color.argb(48, 0, 0, 0)
+            c.drawPath(path, paint)
+            // body with a light-to-dark gradient
+            slantPoly(u0, u1, 0f, h, h, s, path)
+            paint.shader = LinearGradient(
+                u0 - s / 2f, 0f, u1 + s / 2f, 0f,
+                mix(base, Color.WHITE, 0.16f), mix(base, Color.BLACK, 0.24f), Shader.TileMode.CLAMP
+            )
+            c.drawPath(path, paint)
+            paint.shader = null
+            // white pinstripe + catch-light on the left edge
+            slantPoly(u0 + sw * 0.16f, u0 + sw * 0.22f, 0f, h, h, s, path)
+            paint.color = Color.argb(190, 255, 255, 255)
+            c.drawPath(path, paint)
+            slantPoly(u0, u0 + 3f, 0f, h, h, s, path)
+            paint.color = Color.argb(110, 255, 255, 255)
+            c.drawPath(path, paint)
+            // bright leading edge while it moves
+            val glow = min(1f, away * 8f)
+            if (glow > 0f) {
+                if (top) slantPoly(u0, u1, h - 9f, h, h, s, path) else slantPoly(u0, u1, 0f, 9f, h, s, path)
+                paint.color = Color.argb((220f * glow).toInt(), 255, 255, 255)
+                c.drawPath(path, paint)
+            }
+            c.restore()
+        }
+    }
+
+    // ---------- SPLIT: two layered halves slam together along a slanted seam ----------
+    private fun drawSplit(c: Canvas, t: Float, inStart: Float, outStart: Float, cs: Float) {
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        val s = h * 0.13f
+        val cx = w / 2f
+        val travel = cx + s + 14f
+        val stripe = w * 0.05f
+        val xl = -s - 24f
+        val xr = w + s + 24f
+        for (i in 0 until 4) {
+            val away = awayOf(t, inStart, outStart, elSplit[i])
+            if (away >= 1f) continue
+            val left = i % 2 == 0
+            val front = i >= 2
+            val pull = if (front) stripe / 2f else -3f
+            val col = if (front) colA else colB
+
+            path.reset()
+            if (left) {
+                path.moveTo(xl, 0f)
+                path.lineTo(cx + s / 2f - pull, 0f)
+                path.lineTo(cx - s / 2f - pull, h)
+                path.lineTo(xl, h)
+            } else {
+                path.moveTo(cx + s / 2f + pull, 0f)
+                path.lineTo(xr, 0f)
+                path.lineTo(xr, h)
+                path.lineTo(cx - s / 2f + pull, h)
+            }
+            path.close()
+
+            c.save()
+            c.translate(if (left) -away * travel else away * travel, 0f)
+            if (front) {
+                c.save()
+                c.translate(if (left) 16f else -16f, 0f)
+                paint.color = Color.argb(60, 0, 0, 0)
+                c.drawPath(path, paint)
+                c.restore()
+            }
+            paint.shader = if (left) {
+                LinearGradient(0f, 0f, cx, 0f, mix(col, Color.BLACK, 0.22f), mix(col, Color.WHITE, 0.12f), Shader.TileMode.CLAMP)
+            } else {
+                LinearGradient(cx, 0f, w, 0f, mix(col, Color.WHITE, 0.12f), mix(col, Color.BLACK, 0.22f), Shader.TileMode.CLAMP)
+            }
+            c.drawPath(path, paint)
+            paint.shader = null
+            if (front) {
+                if (left) slantPoly(cx - pull - 5f, cx - pull, 0f, h, h, s, path)
+                else slantPoly(cx + pull, cx + pull + 5f, 0f, h, h, s, path)
+                paint.color = Color.argb(235, 255, 255, 255)
+                c.drawPath(path, paint)
+            }
+            c.restore()
+        }
+        // light beam along the seam when the halves meet
+        val bp = (t - cs) / 0.4f
+        if (bp in 0f..1f) {
+            val half = w * (0.01f + 0.05f * bp)
+            slantPoly(cx - half, cx + half, 0f, h, h, s, path)
+            val q = 1f - bp
+            paint.color = Color.argb((200f * q * q).toInt(), 255, 255, 255)
+            c.drawPath(path, paint)
+        }
+    }
+
+    // ---------- BLINDS: six slanted slabs sliding in alternately from left and right ----------
+    private fun drawBlinds(c: Canvas, t: Float, inStart: Float, outStart: Float) {
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        val n = 6
+        val rowH = h / n
+        val s2 = rowH * 0.9f
+        val travel = w + s2 + 24f
+        val xl = -s2 - 12f
+        val xr = w + 12f
+        for (i in 0 until n) {
+            val away = awayOf(t, inStart, outStart, elBlinds[i])
+            if (away >= 1f) continue
+            val fromLeft = i % 2 == 0
+            val y0 = i * rowH - 1f
+            val y1 = (i + 1) * rowH + 1f
+            val base = if (i % 2 == 0) colA else colB
+            c.save()
+            c.translate(if (fromLeft) -away * travel else away * travel, 0f)
+            // shadow below the slab
+            c.save()
+            c.translate(0f, rowH * 0.07f)
+            hBand(xl, xr, y0, y1, y0, y1, s2, path)
+            paint.color = Color.argb(60, 0, 0, 0)
+            c.drawPath(path, paint)
+            c.restore()
+            // body
+            hBand(xl, xr, y0, y1, y0, y1, s2, path)
+            paint.shader = LinearGradient(
+                0f, y0, 0f, y1, mix(base, Color.WHITE, 0.18f), mix(base, Color.BLACK, 0.2f), Shader.TileMode.CLAMP
+            )
+            c.drawPath(path, paint)
+            paint.shader = null
+            // white stripe near the bottom edge
+            hBand(xl, xr, y1 - rowH * 0.16f, y1 - rowH * 0.11f, y0, y1, s2, path)
+            paint.color = Color.argb(200, 255, 255, 255)
             c.drawPath(path, paint)
             c.restore()
         }
+    }
+
+    // ---------- BURST: two concentric discs with a rotating sunburst ----------
+    private fun drawBurst(c: Canvas, t: Float, inStart: Float, outStart: Float) {
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+        val rMax = hypot(cx, cy) * 1.05f
+        for (i in 0 until 2) {
+            val away = awayOf(t, inStart, outStart, elBurst[i])
+            val r = rMax * (1f - away)
+            if (r < 2f) continue
+            val base = if (i == 0) colB else colA
+            paint.shader = RadialGradient(
+                cx, cy, r, mix(base, Color.WHITE, 0.2f), mix(base, Color.BLACK, 0.28f), Shader.TileMode.CLAMP
+            )
+            c.drawCircle(cx, cy, r, paint)
+            paint.shader = null
+            if (i == 1) {
+                clip.reset()
+                clip.addCircle(cx, cy, r, Path.Direction.CW)
+                c.save()
+                c.clipPath(clip)
+                val rot = t * 0.4f
+                val nW = 16
+                paint.color = Color.argb(46, 255, 255, 255)
+                for (j in 0 until nW) {
+                    val a0 = rot + j * 6.2831855f / nW
+                    val a1 = a0 + 3.1415927f / nW
+                    path.reset()
+                    path.moveTo(cx, cy)
+                    path.lineTo(cx + rMax * 1.3f * cos(a0), cy + rMax * 1.3f * sin(a0))
+                    path.lineTo(cx + rMax * 1.3f * cos(a1), cy + rMax * 1.3f * sin(a1))
+                    path.close()
+                    c.drawPath(path, paint)
+                }
+                c.restore()
+            }
+            // bright rim
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = h * 0.008f
+            paint.color = Color.argb(200, 255, 255, 255)
+            c.drawCircle(cx, cy, r, paint)
+            paint.style = Paint.Style.FILL
+        }
+    }
+
+    // ---------- label: big italic letters slamming in one by one ----------
+    private fun fitSize(txt: String, maxW: Float): Float {
+        tFill.textSize = 100f
+        val wid100 = tFill.measureText(txt) + 5f * max(0, txt.length - 1)
+        return min(maxW / wid100 * 100f, bh * 0.2f)
+    }
+
+    private fun drawLabel(c: Canvas, t: Float, sp: Spot, cs: Float, ce: Float) {
+        val tt = t - cs
+        if (tt < Fx.TEXT_DELAY) return
+        val exitP = ((t - (ce - 0.12f)) / Fx.EXIT).coerceIn(0f, 1f)
+        if (exitP >= 1f) return
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+
+        // one line, or two lines when that lets the letters be a lot bigger (portrait video)
+        var lines = listOf(sp.label)
+        var size = fitSize(sp.label, w * 0.86f)
+        val mid = sp.label.length / 2
+        var split = -1
+        for (i in sp.label.indices) {
+            if (sp.label[i] == ' ' && (split < 0 || abs(i - mid) < abs(split - mid))) split = i
+        }
+        if (split > 0 && size < h * 0.12f) {
+            val l1 = sp.label.substring(0, split)
+            val l2 = sp.label.substring(split + 1)
+            val s2 = min(fitSize(l1, w * 0.86f), fitSize(l2, w * 0.86f))
+            if (s2 > size * 1.25f) {
+                lines = listOf(l1, l2)
+                size = s2
+            }
+        }
+
+        val cx = w / 2f
+        val cy = h / 2f
+        tFill.textSize = size
+        tLine.textSize = size
+        val capH = size * 0.72f
+        val gap = size * 0.05f
+        val lineH = size * 1.02f
+        val decay = exp(-tt * 5f)
+        val shx = sin(tt * 110f) * size * 0.03f * decay
+        val shy = cos(tt * 93f) * size * 0.02f * decay
+        val pulse = 1f + 0.012f * sin(tt * 7f)
+        val ext = size * 0.02f
+        val extColor = mix(colB, Color.BLACK, 0.55f)
+        val glowColor = mix(colA, Color.WHITE, 0.35f)
+        tFill.shader = LinearGradient(
+            0f, -capH / 2f, 0f, capH / 2f, Color.WHITE, 0xFFFFE08A.toInt(), Shader.TileMode.CLAMP
+        )
+        tLine.strokeWidth = size * 0.11f
+
+        var idx = 0
+        for (li in lines.indices) {
+            val line = lines[li]
+            val cw = FloatArray(line.length) { tFill.measureText(line[it].toString()) }
+            var lw = gap * max(0, line.length - 1)
+            for (v in cw) lw += v
+            var x = cx - lw / 2f
+            val baseY = cy + (li - (lines.size - 1) / 2f) * lineH + capH / 2f
+            for (ci in line.indices) {
+                val i = idx++
+                val wc = cw[ci]
+                val ch = line[ci]
+                if (ch != ' ') {
+                    val p = ((tt - (Fx.TEXT_DELAY + i * Fx.LETTER_STEP)) / Fx.SLAM).coerceIn(0f, 1f)
+                    if (p > 0f) {
+                        val sc = (1f + 1.4f * (1f - easeOutBack(p))) * pulse * (1f + 0.9f * easeIn(exitP))
+                        val rot = (1f - easeOut(p)) * (if (i % 2 == 0) -12f else 12f)
+                        val al = min(1f, p * 4f) * (1f - exitP)
+                        val a255 = (al * 255f).toInt()
+                        val s = ch.toString()
+                        val dx0 = -wc / 2f
+                        val dy0 = capH / 2f
+                        c.save()
+                        c.translate(x + wc / 2f + shx, baseY - capH / 2f + shy)
+                        c.scale(sc, sc)
+                        c.rotate(rot)
+                        // chunky 3D extrusion
+                        tLine.clearShadowLayer()
+                        tLine.color = Color.argb(a255, Color.red(extColor), Color.green(extColor), Color.blue(extColor))
+                        for (d in 4 downTo 1) c.drawText(s, dx0 + d * ext, dy0 + d * ext, tLine)
+                        // dark outline with a soft glow
+                        tLine.setShadowLayer(size * 0.22f, 0f, 0f, glowColor)
+                        tLine.color = Color.argb(a255, 14, 16, 24)
+                        c.drawText(s, dx0, dy0, tLine)
+                        tLine.clearShadowLayer()
+                        // white-to-warm face
+                        tFill.alpha = a255
+                        c.drawText(s, dx0, dy0, tFill)
+                        c.restore()
+                    }
+                }
+                x += wc + gap
+            }
+            if (li < lines.size - 1) idx++
+        }
+        tFill.shader = null
+        tFill.alpha = 255
     }
 }
 
@@ -485,11 +1214,18 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var mergeBtn: Button
     private var inS = 1.0f
-    private var holdS = 1.0f
+    private var holdS = 1.4f
     private var outS = 1.0f
     private var colTop = 0xFF0B1F3A.toInt()
     private var colBottom = 0xFFE63946.toInt()
-    private var overlays: List<BarsTransitionOverlay> = emptyList()
+    private var overlays: List<TransitionOverlay> = emptyList()
+    private var styleChoice = 0   // 0 = mix, 1..4 = bars / split / blinds / burst
+    private var sfxOn = true
+    private var sfxVol = 0.7f
+    private var introOn = true
+    private var outroOn = true
+    private lateinit var introEdit: EditText
+    private lateinit var outroEdit: EditText
     private var fillStats = FillStats()
     private var transformer: Transformer? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -681,6 +1417,63 @@ class MainActivity : ComponentActivity() {
         dlg.show()
     }
 
+    private fun chipRow(labels: List<String>, selected: Int, onSelect: (Int) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chips = ArrayList<TextView>()
+        fun paintChips(sel: Int) {
+            chips.forEachIndexed { i, tv ->
+                val on = i == sel
+                tv.background = rounded(if (on) ACCENT else 0xFFE5E7EB.toInt(), 18)
+                tv.setTextColor(if (on) Color.WHITE else INK)
+            }
+        }
+        labels.forEachIndexed { i, l ->
+            val tv = TextView(this).apply {
+                text = l
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(9), dp(4), dp(9))
+                setOnClickListener { onSelect(i); paintChips(i) }
+            }
+            chips.add(tv)
+            row.addView(
+                tv,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { if (i > 0) leftMargin = dp(6) }
+            )
+        }
+        paintChips(selected)
+        return row
+    }
+
+    private fun checkRow(label: String, on: Boolean, onChange: (Boolean) -> Unit): CheckBox =
+        CheckBox(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(INK)
+            isChecked = on
+            setOnCheckedChangeListener { _, b -> onChange(b) }
+        }
+
+    private fun textField(initial: String, hintText: String): EditText = EditText(this).apply {
+        setText(initial)
+        hint = hintText
+        textSize = 15f
+        setTextColor(INK)
+        isSingleLine = true
+        inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        filters = arrayOf(InputFilter.LengthFilter(22))
+    }
+
+    private fun labelFor(st: TStyle, round: Int): String = when (st) {
+        TStyle.BARS -> "FIGHT!"
+        TStyle.SPLIT -> "ROUND $round!"
+        TStyle.BLINDS -> "GET READY!"
+        TStyle.BURST -> "LET'S GO!"
+    }
+
     // ---------- screen ----------
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -717,12 +1510,33 @@ class MainActivity : ComponentActivity() {
             setTextColor(INK)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
+        style.addView(
+            chipRow(listOf("Mix", "Bars", "Split", "Blinds", "Burst"), styleChoice) { styleChoice = it },
+            lp(10)
+        )
         style.addView(slider("Bars in: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { inS = 0.2f + it * 0.1f }, lp(10))
-        style.addView(slider("Hold (full cover): ", 30, 10, { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(10))
+        style.addView(slider("Hold (full cover): ", 30, 14, { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(10))
         style.addView(slider("Bars out: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { outS = 0.2f + it * 0.1f }, lp(10))
         style.addView(colorRow("Top bars", colTop) { colTop = it }, lp(8))
         style.addView(colorRow("Bottom bars", colBottom) { colBottom = it }, lp(0))
         root.addView(style, lp(14))
+
+        val extras = card()
+        extras.addView(TextView(this).apply {
+            text = "Intro, outro & sound"
+            textSize = 17f
+            setTextColor(INK)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        extras.addView(checkRow("Intro at the start", introOn) { introOn = it }, lp(6))
+        introEdit = textField("LET'S START!", "Intro text")
+        extras.addView(introEdit, lp(0))
+        extras.addView(checkRow("Outro at the end", outroOn) { outroOn = it }, lp(8))
+        outroEdit = textField("IT'S FINISHED!", "Outro text")
+        extras.addView(outroEdit, lp(0))
+        extras.addView(checkRow("Sound effects (soft ASMR shuffle)", sfxOn) { sfxOn = it }, lp(10))
+        extras.addView(slider("SFX volume: ", 100, 70, { "$it%" }) { sfxVol = it / 100f }, lp(4))
+        root.addView(extras, lp(12))
 
         mergeBtn = pill("Merge videos", GO).apply { setOnClickListener { merge() } }
         root.addView(mergeBtn, lp(18))
@@ -871,27 +1685,43 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Add at least 2 videos", Toast.LENGTH_SHORT).show()
             return
         }
+        val n = clips.size
         val (w, h) = targetSize(clips[0].uri)
-        val made = mutableListOf<BarsTransitionOverlay>()
+        val styles = TStyle.values()
+
+        // one Spot per junction (shared by the clip before and the clip after it)
+        var counter = 0
+        val junction = arrayOfNulls<Spot>(n - 1)
+        for (i in 0 until n - 1) {
+            if (!clips[i].transAfter) continue
+            val st = if (styleChoice == 0) styles[counter % styles.size] else styles[styleChoice - 1]
+            counter++
+            junction[i] = Spot(st, labelFor(st, i + 2), SpotKind.CUT, holdS / 2, holdS / 2)
+        }
+        val introText = introEdit.text.toString().trim().uppercase().ifEmpty { "LET'S START!" }
+        val outroText = outroEdit.text.toString().trim().uppercase().ifEmpty { "IT'S FINISHED!" }
+        val introStyle = if (styleChoice == 0) TStyle.BURST else styles[styleChoice - 1]
+        val outroStyle = if (styleChoice == 0) TStyle.BARS else styles[styleChoice - 1]
+        val introSpot = if (introOn) Spot(introStyle, introText, SpotKind.INTRO, 0f, max(holdS, 1.4f)) else null
+        val outroSpot = if (outroOn) Spot(outroStyle, outroText, SpotKind.OUTRO, max(holdS * 1.2f, 1.8f), 0f) else null
+
+        val made = mutableListOf<TransitionOverlay>()
         fillStats = FillStats()
         val items = clips.mapIndexed { i, c ->
             val fx = mutableListOf<Effect>(
                 Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
             )
-            val before = i > 0 && clips[i - 1].transAfter
-            val after = i < clips.size - 1 && c.transAfter
-            if (before || after) {
-                val ov = BarsTransitionOverlay(
-                    w, h, inS, holdS, outS, colTop, colBottom,
-                    c.durMs / 1000f, before, after
-                )
-                made.add(ov)
+            val head = if (i == 0) introSpot else junction[i - 1]
+            val tail = if (i == n - 1) outroSpot else junction[i]
+            if (head != null || tail != null) {
                 val clipS = c.durMs / 1000f
+                val ov = TransitionOverlay(w, h, inS, outS, colTop, colBottom, clipS, head, tail)
+                made.add(ov)
                 fx.add(
                     FrameFillEffect(
-                        clipS, before, after,
-                        holdS / 2 + outS + 0.4f,
-                        inS + holdS / 2 + 0.4f,
+                        clipS, head != null, tail != null,
+                        (head?.let { it.coverAfter + outS } ?: 0f) + 0.4f,
+                        (tail?.let { it.coverBefore + inS } ?: 0f) + 0.4f,
                         fillStats
                     )
                 )
@@ -902,10 +1732,51 @@ class MainActivity : ComponentActivity() {
                 .build()
         }
         overlays = made
-        val composition = Composition.Builder(EditedMediaItemSequence(items)).build()
-        val out = File(cacheDir, "merged.mp4").also { it.delete() }
+
+        // sound cues, placed on the final timeline
+        val events = ArrayList<SoundEvent>()
+        var acc = 0f
+        var durationsOk = true
+        clips.forEachIndexed { i, c ->
+            val d = c.durMs / 1000f
+            if (d <= 0f) durationsOk = false
+            if (i == 0 && introSpot != null) events.addAll(Fx.soundFor(introSpot, 0f, inS, outS))
+            acc += d
+            if (i < n - 1) {
+                junction[i]?.let { events.addAll(Fx.soundFor(it, acc, inS, outS)) }
+            } else {
+                outroSpot?.let { events.addAll(Fx.soundFor(it, acc, inS, outS)) }
+            }
+        }
+        val totalS = acc
+        val vol = sfxVol
 
         mergeBtn.isEnabled = false
+        if (sfxOn && durationsOk && events.isNotEmpty()) {
+            status.text = "Making sounds…"
+            val wav = File(cacheDir, "sfx.wav").also { it.delete() }
+            Thread {
+                val ok = try {
+                    SfxWriter.write(wav, events, totalS, vol)
+                } catch (e: Throwable) {
+                    false
+                }
+                runOnUiThread { startExport(items, if (ok) wav else null) }
+            }.start()
+        } else {
+            startExport(items, null)
+        }
+    }
+
+    private fun startExport(items: List<EditedMediaItem>, sfx: File?) {
+        val sequences = mutableListOf(EditedMediaItemSequence(items))
+        if (sfx != null) {
+            val sfxItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(sfx))).build()
+            sequences.add(EditedMediaItemSequence(listOf(sfxItem)))
+        }
+        val composition = Composition.Builder(sequences).build()
+        val out = File(cacheDir, "merged.mp4").also { it.delete() }
+
         status.text = "Merging… 0%"
 
         val t = Transformer.Builder(this)
@@ -913,6 +1784,7 @@ class MainActivity : ComponentActivity() {
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     handler.removeCallbacksAndMessages(null)
+                    sfx?.delete()
                     status.text = "Saving…"
                     saveToMovies(out)
                 }
@@ -923,6 +1795,7 @@ class MainActivity : ComponentActivity() {
                     exportException: ExportException
                 ) {
                     handler.removeCallbacksAndMessages(null)
+                    sfx?.delete()
                     mergeBtn.isEnabled = true
                     status.text = "Failed: ${exportException.message}"
                 }
@@ -959,6 +1832,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     mergeBtn.isEnabled = true
                     status.text = "Done. Saved to Movies/VideoMerger" + diag()
+                    overlays.forEach { it.freeFrames() }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
