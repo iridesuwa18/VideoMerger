@@ -14,6 +14,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.opengl.GLES20
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -39,9 +40,16 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.media3.common.Effect
+import androidx.media3.common.GlObjectsProvider
+import androidx.media3.common.GlTextureInfo
+import androidx.media3.common.VideoFrameProcessingException
+import androidx.media3.common.util.GlProgram
+import androidx.media3.common.util.GlUtil
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.GlEffect
+import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.TextureOverlay
@@ -55,6 +63,7 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.google.common.collect.ImmutableList
 import java.io.File
+import java.util.concurrent.Executor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -217,6 +226,249 @@ class BarsTransitionOverlay(
     }
 }
 
+/** Counters shown in the status line so we can see whether gaps were filled. */
+class FillStats {
+    @Volatile var inputs = 0
+    @Volatile var filled = 0
+    @Volatile var maxGapMs = 0L
+}
+
+/**
+ * Screen recordings (and some phone videos) are variable-frame-rate: when the picture is
+ * static the file has NO frames for long stretches. An overlay is only drawn when a video frame
+ * arrives, so over a static stretch the bars froze and then vanished when the next real frame
+ * showed up. This effect repeats the last frame at a steady 30 fps, but ONLY inside the
+ * transition windows, so the bars animate smoothly no matter how sparse the source is.
+ */
+class FrameFillEffect(
+    private val clipDurS: Float,
+    private val atStart: Boolean,
+    private val atEnd: Boolean,
+    private val headEndS: Float,
+    private val tailLenS: Float,
+    private val stats: FillStats
+) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        FrameFillProgram(context, useHdr, clipDurS, atStart, atEnd, headEndS, tailLenS, stats)
+}
+
+class FrameFillProgram(
+    context: Context,
+    private val useHdr: Boolean,
+    private val clipDurS: Float,
+    private val atStart: Boolean,
+    private val atEnd: Boolean,
+    private val headEndS: Float,
+    private val tailLenS: Float,
+    private val stats: FillStats
+) : GlShaderProgram {
+
+    private sealed class Job {
+        class Dup(val pts: Long) : Job()
+        class Input(val tex: GlTextureInfo, val pts: Long) : Job()
+        class End : Job()
+    }
+
+    private val stepUs = 33_333L
+    private val poolSize = 3
+    private val copyProgram: GlProgram
+
+    private var inputListener: GlShaderProgram.InputListener = object : GlShaderProgram.InputListener {}
+    private var outputListener: GlShaderProgram.OutputListener = object : GlShaderProgram.OutputListener {}
+    private var errorExecutor: Executor = Executor { it.run() }
+    private var errorListener: GlShaderProgram.ErrorListener = GlShaderProgram.ErrorListener { }
+
+    private val pool = ArrayList<GlTextureInfo>()
+    private val free = java.util.ArrayDeque<GlTextureInfo>()
+    private var held: GlTextureInfo? = null
+    private var hasHeld = false
+    private var heldPts = 0L
+    private var firstPts = -1L
+    private var texW = 0
+    private var texH = 0
+    private val jobs = java.util.ArrayDeque<Job>()
+    private var draining = false
+
+    init {
+        try {
+            copyProgram = GlProgram(
+                context,
+                "shaders/vertex_shader_transformation_es2.glsl",
+                "shaders/fragment_shader_transformation_es2.glsl"
+            )
+            val identity = GlUtil.create4x4IdentityMatrix()
+            copyProgram.setFloatsUniform("uTexTransformationMatrix", identity)
+            copyProgram.setFloatsUniform("uTransformationMatrix", identity)
+            copyProgram.setFloatsUniform("uRgbMatrix", identity)
+            copyProgram.setBufferAttribute(
+                "aFramePosition",
+                GlUtil.getNormalizedCoordinateBounds(),
+                GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+            )
+        } catch (e: Exception) {
+            throw VideoFrameProcessingException.from(e)
+        }
+    }
+
+    override fun setInputListener(inputListener: GlShaderProgram.InputListener) {
+        this.inputListener = inputListener
+        inputListener.onReadyToAcceptInputFrame()
+    }
+
+    override fun setOutputListener(outputListener: GlShaderProgram.OutputListener) {
+        this.outputListener = outputListener
+    }
+
+    override fun setErrorListener(executor: Executor, errorListener: GlShaderProgram.ErrorListener) {
+        this.errorExecutor = executor
+        this.errorListener = errorListener
+    }
+
+    private fun fail(e: Exception) {
+        errorExecutor.execute { errorListener.onError(VideoFrameProcessingException.from(e)) }
+    }
+
+    private fun inWindow(ptsUs: Long): Boolean {
+        val local = (ptsUs - firstPts) / 1_000_000f
+        return (atStart && local <= headEndS) || (atEnd && local >= clipDurS - tailLenS)
+    }
+
+    private fun ensureTextures(p: GlObjectsProvider, w: Int, h: Int) {
+        if (pool.isNotEmpty() && w == texW && h == texH) return
+        releaseTextures()
+        texW = w
+        texH = h
+        for (i in 0 until poolSize) {
+            val t = p.createBuffersForTexture(GlUtil.createTexture(w, h, useHdr), w, h)
+            pool.add(t)
+            free.add(t)
+        }
+        held = p.createBuffersForTexture(GlUtil.createTexture(w, h, useHdr), w, h)
+    }
+
+    private fun releaseTextures() {
+        pool.forEach { it.release() }
+        held?.release()
+        pool.clear()
+        free.clear()
+        held = null
+        hasHeld = false
+    }
+
+    private fun copy(srcTexId: Int, dst: GlTextureInfo) {
+        GlUtil.focusFramebufferUsingCurrentContext(dst.fboId, dst.width, dst.height)
+        GlUtil.clearFocusedBuffers()
+        copyProgram.use()
+        copyProgram.setSamplerTexIdUniform("uTexSampler", srcTexId, 0)
+        copyProgram.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+    }
+
+    override fun queueInputFrame(
+        glObjectsProvider: GlObjectsProvider,
+        inputTexture: GlTextureInfo,
+        presentationTimeUs: Long
+    ) {
+        try {
+            ensureTextures(glObjectsProvider, inputTexture.width, inputTexture.height)
+            if (firstPts < 0) firstPts = presentationTimeUs
+            stats.inputs++
+            if (hasHeld) {
+                val gapMs = (presentationTimeUs - heldPts) / 1000
+                if (inWindow(heldPts) && gapMs > stats.maxGapMs) stats.maxGapMs = gapMs
+                var ts = heldPts + stepUs
+                while (ts <= presentationTimeUs - stepUs / 2) {
+                    if (inWindow(ts)) jobs.add(Job.Dup(ts))
+                    ts += stepUs
+                }
+            }
+            jobs.add(Job.Input(inputTexture, presentationTimeUs))
+            drain()
+        } catch (e: Exception) {
+            fail(e)
+        }
+    }
+
+    /** Emits queued frames in order, whenever an output texture is free. */
+    private fun drain() {
+        if (draining) return
+        draining = true
+        try {
+            while (true) {
+                val job = jobs.peekFirst() ?: return
+                when (job) {
+                    is Job.Dup -> {
+                        val out = free.pollFirst() ?: return
+                        jobs.pollFirst()
+                        copy(held!!.texId, out)
+                        stats.filled++
+                        outputListener.onOutputFrameAvailable(out, job.pts)
+                    }
+                    is Job.Input -> {
+                        val out = free.pollFirst() ?: return
+                        jobs.pollFirst()
+                        copy(job.tex.texId, out)
+                        copy(job.tex.texId, held!!)
+                        hasHeld = true
+                        heldPts = job.pts
+                        outputListener.onOutputFrameAvailable(out, job.pts)
+                        inputListener.onInputFrameProcessed(job.tex)
+                        inputListener.onReadyToAcceptInputFrame()
+                    }
+                    is Job.End -> {
+                        jobs.pollFirst()
+                        hasHeld = false
+                        firstPts = -1L
+                        outputListener.onCurrentOutputStreamEnded()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            fail(e)
+        } finally {
+            draining = false
+        }
+    }
+
+    override fun releaseOutputFrame(outputTexture: GlTextureInfo) {
+        if (pool.none { it === outputTexture }) return
+        if (free.none { it === outputTexture }) free.add(outputTexture)
+        drain()
+    }
+
+    override fun signalEndOfCurrentInputStream() {
+        if (hasHeld && atEnd) {
+            val endLimit = firstPts + (clipDurS * 1_000_000f).toLong() - stepUs
+            var ts = heldPts + stepUs
+            while (ts <= endLimit) {
+                if (inWindow(ts)) jobs.add(Job.Dup(ts))
+                ts += stepUs
+            }
+        }
+        jobs.add(Job.End())
+        drain()
+    }
+
+    override fun flush() {
+        jobs.clear()
+        free.clear()
+        pool.forEach { free.add(it) }
+        hasHeld = false
+        firstPts = -1L
+        inputListener.onFlush()
+        inputListener.onReadyToAcceptInputFrame()
+    }
+
+    override fun release() {
+        try {
+            releaseTextures()
+            copyProgram.delete()
+        } catch (e: Exception) {
+            throw VideoFrameProcessingException.from(e)
+        }
+    }
+}
+
 class Clip(val uri: Uri, val name: String, val durMs: Long, var transAfter: Boolean = true)
 
 class MainActivity : ComponentActivity() {
@@ -238,6 +490,7 @@ class MainActivity : ComponentActivity() {
     private var colTop = 0xFF0B1F3A.toInt()
     private var colBottom = 0xFFE63946.toInt()
     private var overlays: List<BarsTransitionOverlay> = emptyList()
+    private var fillStats = FillStats()
     private var transformer: Transformer? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -608,7 +861,7 @@ class MainActivity : ComponentActivity() {
 
     private fun diag(): String {
         if (overlays.isEmpty()) return ""
-        return "\nTransition check: spots=${overlays.size}, calls=${overlays.sumOf { it.calls }}, drawn=${overlays.sumOf { it.drawn }}"
+        return "\nTransition check: spots=${overlays.size}, calls=${overlays.sumOf { it.calls }}, drawn=${overlays.sumOf { it.drawn }}, filled=${fillStats.filled}, longest source gap=${fillStats.maxGapMs}ms"
     }
 
     // ---------- merge ----------
@@ -620,6 +873,7 @@ class MainActivity : ComponentActivity() {
         }
         val (w, h) = targetSize(clips[0].uri)
         val made = mutableListOf<BarsTransitionOverlay>()
+        fillStats = FillStats()
         val items = clips.mapIndexed { i, c ->
             val fx = mutableListOf<Effect>(
                 Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
@@ -632,6 +886,15 @@ class MainActivity : ComponentActivity() {
                     c.durMs / 1000f, before, after
                 )
                 made.add(ov)
+                val clipS = c.durMs / 1000f
+                fx.add(
+                    FrameFillEffect(
+                        clipS, before, after,
+                        holdS / 2 + outS + 0.4f,
+                        inS + holdS / 2 + 0.4f,
+                        fillStats
+                    )
+                )
                 fx.add(OverlayEffect(ImmutableList.of<TextureOverlay>(ov)))
             }
             EditedMediaItem.Builder(MediaItem.fromUri(c.uri))
