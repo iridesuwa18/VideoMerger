@@ -23,8 +23,6 @@ import android.opengl.GLES20
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.Editable
@@ -73,7 +71,6 @@ import androidx.media3.transformer.Transformer
 import com.google.common.collect.ImmutableList
 import java.io.File
 import java.io.OutputStream
-import java.util.Locale
 import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.cos
@@ -130,7 +127,7 @@ class SatValView(ctx: Context) : View(ctx) {
 
 enum class TStyle { BARS, SPLIT, BLINDS, BURST }
 enum class SpotKind { CUT, INTRO, OUTRO }
-enum class SoundKind { SWISH, RIFFLE, THUMP, TICK, CHIME, WHOOSH, CLANG, ZAP, BOOM, TING, VOICE }
+enum class SoundKind { SWISH, RIFFLE, THUMP, TICK, CHIME, WHOOSH, CLANG, ZAP, BOOM, TING }
 
 /** One moving piece of a transition (a bar, a half, a slab, a circle) with its stagger and stereo position. */
 class Elem(val inFrac: Float, val outFrac: Float, val pan: Float)
@@ -151,14 +148,12 @@ class Spot(
 class SoundEvent(
     var timeS: Float,
     val kind: SoundKind,
-    var durS: Float,
+    val durS: Float,
     val pan: Float,
     val gain: Float,
     val a: Float = 0f,
     val b: Float = 1f,
-    val c: Float = 0.28f,
-    /** For VOICE events: the word to say. */
-    val text: String = ""
+    val c: Float = 0.28f
 )
 
 object Fx {
@@ -201,7 +196,7 @@ object Fx {
     }
 
     /** All sound cues for one transition moment. cutT = time of the cut on the final timeline. */
-    fun soundFor(sp: Spot, cutT: Float, inS: Float, outS: Float, voice: Boolean = false): List<SoundEvent> {
+    fun soundFor(sp: Spot, cutT: Float, inS: Float, outS: Float): List<SoundEvent> {
         val ev = ArrayList<SoundEvent>()
         val el = elems(sp.style)
         val inBar = 0.45f * inS
@@ -226,12 +221,8 @@ object Fx {
         for (k in wordsL.indices) {
             val ws = coverStart + k * seg
             val hot = wordsL.size > 1 && k == wordsL.size - 1
-            val heavy = hot || sp.kind != SpotKind.CUT
-            impactSounds(ev, ws, heavy)
+            impactSounds(ev, ws, hot || sp.kind != SpotKind.CUT)
             val label = wordsL[k]
-            if (voice && label.any { it.isLetterOrDigit() }) {
-                ev.add(SoundEvent(ws + 0.06f, SoundKind.VOICE, 1.5f, 0f, 1f, a = if (heavy) 1f else 0f, text = label))
-            }
             for (i in label.indices) {
                 if (label[i] == ' ') continue
                 val tk = ws + Fx.TEXT_DELAY + i * Fx.LETTER_STEP + Fx.SLAM * 0.55f
@@ -285,7 +276,6 @@ object Synth {
         SoundKind.ZAP -> zap(ev)
         SoundKind.BOOM -> boom(ev)
         SoundKind.TING -> ting(ev)
-        SoundKind.VOICE -> Voice.render(ev)
     }
 
     private fun tailFade(i: Int, n: Int): Float = min(1f, (n - i) / 1500f)
@@ -579,99 +569,6 @@ object Synth {
             out[i * 2 + 1] = s * g[1]
         }
         return out
-    }
-}
-
-/** Announcer voice: each word is spoken by the phone's own text-to-speech engine, then roughed up to sound like an arcade announcer. */
-object Voice {
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, FloatArray>()
-
-    private fun key(text: String, hot: Boolean) = text + if (hot) "#h" else "#n"
-    fun clear() = cache.clear()
-    fun has(text: String, hot: Boolean) = cache.containsKey(key(text, hot))
-    fun lengthS(text: String, hot: Boolean): Float = (cache[key(text, hot)]?.size ?: 0) / Synth.SR.toFloat()
-
-    fun render(ev: SoundEvent): FloatArray {
-        val m = cache[key(ev.text, ev.a > 0.5f)] ?: return FloatArray(2)
-        val out = FloatArray(m.size * 2)
-        for (i in m.indices) {
-            val v = m[i] * ev.gain
-            out[i * 2] = v
-            out[i * 2 + 1] = v
-        }
-        return out
-    }
-
-    /** Reads the 16-bit WAV that TextToSpeech wrote and stores the processed take. */
-    fun load(text: String, hot: Boolean, file: File): Boolean {
-        val b = try { file.readBytes() } catch (e: Throwable) { return false }
-        if (b.size < 44) return false
-        fun u16(o: Int) = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
-        fun u32(o: Int) = u16(o) or (u16(o + 2) shl 16)
-        var pos = 12
-        var ch = 1
-        var sr = 22050
-        var bits = 16
-        var tag = 1
-        var dataOff = -1
-        var dataLen = 0
-        while (pos + 8 <= b.size) {
-            val id = String(b, pos, 4, Charsets.US_ASCII)
-            val len0 = u32(pos + 4)
-            if (id == "fmt ") {
-                tag = u16(pos + 8); ch = u16(pos + 10); sr = u32(pos + 12); bits = u16(pos + 22)
-            } else if (id == "data") {
-                dataOff = pos + 8
-                dataLen = if (len0 < 0 || dataOff + len0 > b.size) b.size - dataOff else len0
-                break
-            }
-            if (len0 < 0) break
-            pos += 8 + len0 + (len0 and 1)
-        }
-        if (dataOff < 0 || bits != 16 || ch < 1 || sr < 4000 || (tag != 1 && tag != 0xFFFE)) return false
-        val frames = dataLen / (2 * ch)
-        if (frames < 100) return false
-        // mono, resampled to the mixer's rate
-        val outLen = (frames.toLong() * Synth.SR / sr).toInt()
-        val mono = FloatArray(outLen)
-        for (i in 0 until outLen) {
-            val src = i.toFloat() * sr / Synth.SR
-            val i0 = min(frames - 1, src.toInt())
-            val i1 = min(frames - 1, i0 + 1)
-            val fr = src - i0
-            val o0 = dataOff + i0 * 2 * ch
-            val o1 = dataOff + i1 * 2 * ch
-            val s0 = ((b[o0].toInt() and 0xFF) or (b[o0 + 1].toInt() shl 8)).toShort() / 32768f
-            val s1 = ((b[o1].toInt() and 0xFF) or (b[o1 + 1].toInt() shl 8)).toShort() / 32768f
-            mono[i] = s0 + (s1 - s0) * fr
-        }
-        // trim the silence at both ends
-        var a = 0
-        while (a < outLen && abs(mono[a]) < 0.02f) a++
-        var z = outLen - 1
-        while (z > a && abs(mono[z]) < 0.01f) z--
-        if (z - a < 400) return false
-        a = max(0, a - 441)
-        z = min(outLen - 1, z + 2205)
-        var peak = 0f
-        for (i in a..z) peak = max(peak, abs(mono[i]))
-        if (peak < 1e-4f) return false
-        val sc = 0.95f / peak
-        val len = z - a + 1
-        val d1 = (0.09f * Synth.SR).toInt()
-        val d2 = (0.18f * Synth.SR).toInt()
-        val out = FloatArray(len + d2 + 64)
-        for (i in 0 until len) {
-            // push it into soft saturation, then add two slap-back echoes (bigger for the "hot" word)
-            val y = tanh(2.2f * mono[a + i] * sc) * 0.9f
-            out[i] += y
-            out[i + d1] += y * (if (hot) 0.45f else 0.35f)
-            out[i + d2] += y * (if (hot) 0.28f else 0.2f)
-        }
-        val fade = min(300, out.size)
-        for (i in 0 until fade) out[out.size - 1 - i] *= i / fade.toFloat()
-        cache[key(text, hot)] = out
-        return true
     }
 }
 
@@ -1854,7 +1751,6 @@ class MainActivity : ComponentActivity() {
     private var overlays: List<TransitionOverlay> = emptyList()
     private var styleChoice = 0   // 0 = mix, 1..4 = bars / split / blinds / burst
     private var sfxOn = true
-    private var voiceOn = true
     private var sfxVol = 0.7f
     private var introOn = true
     private var outroOn = true
@@ -2181,7 +2077,6 @@ class MainActivity : ComponentActivity() {
         outroEdit = textField("IT'S FINISHED!", "Outro text")
         extras.addView(outroEdit, lp(0))
         extras.addView(checkRow("Sound effects (metal clash & lightning)", sfxOn) { sfxOn = it }, lp(10))
-        extras.addView(checkRow("Announcer voice (says the words)", voiceOn) { voiceOn = it }, lp(4))
         extras.addView(slider("SFX volume: ", 100, 70, { "$it%" }) { sfxVol = it / 100f }, lp(4))
         root.addView(extras, lp(12))
 
@@ -2434,121 +2329,31 @@ class MainActivity : ComponentActivity() {
         clips.forEachIndexed { i, c ->
             val d = c.durMs / 1000f
             if (d <= 0f) durationsOk = false
-            if (i == 0 && introSpot != null) events.addAll(Fx.soundFor(introSpot, 0f, inS, outS, voiceOn))
+            if (i == 0 && introSpot != null) events.addAll(Fx.soundFor(introSpot, 0f, inS, outS))
             acc += d
             if (i < n - 1) {
-                junction[i]?.let { events.addAll(Fx.soundFor(it, acc, inS, outS, voiceOn)) }
+                junction[i]?.let { events.addAll(Fx.soundFor(it, acc, inS, outS)) }
             } else {
-                outroSpot?.let { events.addAll(Fx.soundFor(it, acc, inS, outS, voiceOn)) }
+                outroSpot?.let { events.addAll(Fx.soundFor(it, acc, inS, outS)) }
             }
         }
         val totalS = acc
         val vol = sfxVol
 
         mergeBtn.isEnabled = false
-        val mixEvents = ArrayList(if (sfxOn) events else events.filter { it.kind == SoundKind.VOICE })
-        if ((sfxOn || voiceOn) && durationsOk && mixEvents.isNotEmpty()) {
-            prepareVoices(mixEvents) {
-                status.text = "Making sounds…"
-                val wav = File(cacheDir, "sfx.wav").also { it.delete() }
-                Thread {
-                    val ok = try {
-                        SfxWriter.write(wav, mixEvents, totalS, vol)
-                    } catch (e: Throwable) {
-                        false
-                    }
-                    runOnUiThread { startExport(items, if (ok) wav else null) }
-                }.start()
-            }
+        if (sfxOn && durationsOk && events.isNotEmpty()) {
+            status.text = "Making sounds…"
+            val wav = File(cacheDir, "sfx.wav").also { it.delete() }
+            Thread {
+                val ok = try {
+                    SfxWriter.write(wav, events, totalS, vol)
+                } catch (e: Throwable) {
+                    false
+                }
+                runOnUiThread { startExport(items, if (ok) wav else null) }
+            }.start()
         } else {
             startExport(items, null)
-        }
-    }
-
-    /**
-     * Has the phone's text-to-speech engine say every announcer word once, then calls [done].
-     * If anything goes wrong (no engine, slow engine) the video just gets no voice.
-     */
-    private fun prepareVoices(events: ArrayList<SoundEvent>, done: () -> Unit) {
-        val need = events.filter { it.kind == SoundKind.VOICE }.map { Pair(it.text, it.a > 0.5f) }.distinct()
-        if (need.isEmpty()) {
-            done()
-            return
-        }
-        Voice.clear()
-        status.text = "Recording the announcer…"
-        var finished = false
-        var tts: TextToSpeech? = null
-        fun finish() {
-            if (finished) return
-            finished = true
-            try {
-                tts?.stop()
-                tts?.shutdown()
-            } catch (e: Throwable) {
-            }
-            events.removeAll { it.kind == SoundKind.VOICE && !Voice.has(it.text, it.a > 0.5f) }
-            for (e in events) if (e.kind == SoundKind.VOICE) e.durS = Voice.lengthS(e.text, e.a > 0.5f)
-            done()
-        }
-        handler.postDelayed({ finish() }, 25000)
-
-        val files = ArrayList<Triple<String, Boolean, File>>()
-        var idx = 0
-        var cur: Triple<String, Boolean, File>? = null
-        fun next() {
-            if (finished) return
-            val t = tts
-            if (t == null) {
-                finish()
-                return
-            }
-            if (idx >= need.size) {
-                Thread {
-                    for ((tx, hot, f) in files) {
-                        Voice.load(tx, hot, f)
-                        f.delete()
-                    }
-                    runOnUiThread { finish() }
-                }.start()
-                return
-            }
-            val (text, hot) = need[idx]
-            idx++
-            val f = File(cacheDir, "voice_$idx.wav").also { it.delete() }
-            cur = Triple(text, hot, f)
-            t.setPitch(if (hot) 0.55f else 0.7f)
-            t.setSpeechRate(if (hot) 0.75f else 0.85f)
-            val r = t.synthesizeToFile(text.lowercase(Locale.US), Bundle(), f, "v$idx")
-            if (r != TextToSpeech.SUCCESS) next()
-        }
-        val listener = object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) {
-                runOnUiThread {
-                    cur?.let { files.add(it) }
-                    next()
-                }
-            }
-
-            @Suppress("OVERRIDE_DEPRECATION")
-            override fun onError(utteranceId: String?) {
-                runOnUiThread { next() }
-            }
-        }
-        try {
-            tts = TextToSpeech(this) { st ->
-                val t = tts
-                if (st != TextToSpeech.SUCCESS || t == null) {
-                    finish()
-                    return@TextToSpeech
-                }
-                t.setLanguage(Locale.US)
-                t.setOnUtteranceProgressListener(listener)
-                next()
-            }
-        } catch (e: Throwable) {
-            finish()
         }
     }
 
