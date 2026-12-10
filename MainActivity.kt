@@ -80,8 +80,18 @@ class BarsTransitionOverlay(
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val path = Path()
 
+    // diagnostics, shown after export
+    @Volatile var calls = 0
+    @Volatile var drawn = 0
+    @Volatile var minPtUs = Long.MAX_VALUE
+    @Volatile var maxPtUs = Long.MIN_VALUE
+
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        calls++
+        if (presentationTimeUs < minPtUs) minPtUs = presentationTimeUs
+        if (presentationTimeUs > maxPtUs) maxPtUs = presentationTimeUs
         val t = relTime(presentationTimeUs) ?: return empty
+        drawn++
         flip = 1 - flip
         val bmp = frames[flip]
         bmp.eraseColor(Color.TRANSPARENT)
@@ -159,6 +169,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var mergeBtn: Button
     private lateinit var fancy: CheckBox
     private lateinit var opts: LinearLayout
+    private var overlayRef: BarsTransitionOverlay? = null
+    private var cuts = ""
     private var holdS = 1.5f
     private var speed = 1.0f
     private var colTop = 0xFF0B1F3A.toInt()
@@ -343,7 +355,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun diag(): String {
+        val o = overlayRef ?: return "\nTransition: off"
+        val range = if (o.calls == 0) "none" else
+            "%.1f-%.1fs".format(o.minPtUs / 1e6, o.maxPtUs / 1e6)
+        return "\nTransition: calls=${o.calls}, drawn=${o.drawn}, times=$range, cuts at [$cuts]"
+    }
+
     private fun merge() {
+        overlayRef = null
         if (clips.size < 2) {
             Toast.makeText(this, "Add at least 2 videos", Toast.LENGTH_SHORT).show()
             return
@@ -366,6 +386,8 @@ class MainActivity : ComponentActivity() {
                 boundaries.add(acc * 1000L)
             }
             val overlay = BarsTransitionOverlay(boundaries, w, h, holdS, speed, colTop, colBottom)
+            overlayRef = overlay
+            cuts = boundaries.joinToString { "%.1f".format(it / 1e6) }
             builder.setEffects(
                 Effects(
                     emptyList(),
@@ -429,7 +451,7 @@ class MainActivity : ComponentActivity() {
                 file.delete()
                 runOnUiThread {
                     mergeBtn.isEnabled = true
-                    status.text = "Done. Saved to Movies/VideoMerger"
+                    status.text = "Done. Saved to Movies/VideoMerger" + diag()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
