@@ -156,7 +156,7 @@ class BarsTransitionOverlay(
         calls++
         if (firstPtUs < 0) firstPtUs = presentationTimeUs
         val local = (presentationTimeUs - firstPtUs) / 1_000_000f
-        val headEnd = holdS / 2 + outS + 0.05f
+        val headEnd = holdS / 2 + outS + 0.3f
         val tailStart = -(holdS / 2 + inS) - 0.05f
         var t: Float? = null
         if (atStart && local <= headEnd) t = local
@@ -174,8 +174,7 @@ class BarsTransitionOverlay(
     }
 
     private fun easeOut(p: Float): Float { val q = 1f - p; return 1f - q * q * q }
-    private fun easeInOut(p: Float): Float =
-        if (p < 0.5f) 4f * p * p * p else { val q = -2f * p + 2f; 1f - q * q * q / 2f }
+    private fun easeIn(p: Float): Float = p * p * (0.4f + 0.6f * p)
 
     private fun draw(c: Canvas, t: Float) {
         val w = bw.toFloat()
@@ -192,9 +191,13 @@ class BarsTransitionOverlay(
             if (pin <= 0f) continue
             val pout = ((t - (outStart + (if (top) 0f else outGroupGap) + idx * outStagger)) / outBar).coerceIn(0f, 1f)
             // 0 = fully covering, 1 = fully off screen
-            val away = (1f - easeOut(pin)) + easeInOut(pout)
+            val away = (1f - easeOut(pin)) + easeIn(pout)
             if (away >= 1f) continue
-            val y = away * h * 1.1f * (if (top) -1f else 1f)
+            // Slide along the bar's own axis: top bars go up-right, bottom bars go down-left,
+            // exactly the way each bar is leaning. away = 1 means fully off screen.
+            val dir = if (top) 1f else -1f
+            val dx = away * s * 1.02f * dir
+            val dy = -away * h * 1.02f * dir
 
             val u0 = -s / 2 - 4f + k * sw - 1.5f
             val u1 = u0 + sw + 3f
@@ -207,7 +210,7 @@ class BarsTransitionOverlay(
 
             paint.color = if (top) colorTop else colorBottom
             c.save()
-            c.translate(0f, y)
+            c.translate(dx, dy)
             c.drawPath(path, paint)
             c.restore()
         }
