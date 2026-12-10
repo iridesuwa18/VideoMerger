@@ -2,6 +2,9 @@ package com.example.videomerger
 
 import android.app.AlertDialog
 import android.content.ContentValues
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -10,6 +13,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -31,6 +35,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -600,6 +605,195 @@ class TransitionOverlay(
         out.close()
     }
 
+    /** Draws one preview frame of [sp] at time [t] (0 = the cut) onto any canvas of the same size. */
+    fun drawPreview(c: Canvas, t: Float, sp: Spot) = draw(c, t, sp)
+
+    // ---------- paint helpers ----------
+    private val rng = java.util.Random()
+    private val boltPath = Path()
+    private val bpx = FloatArray(20)
+    private val bpy = FloatArray(20)
+    private val ends = FloatArray(4)
+    private var scan = FloatArray(0)
+    private val strokeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND; strokeCap = Paint.Cap.ROUND
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeJoin = Paint.Join.MITER; strokeCap = Paint.Cap.BUTT; color = Color.BLACK
+    }
+
+    private fun al(f: Float): Int = (f * 255f).toInt().coerceIn(0, 255)
+    private fun opaque(col: Int): Int = col or (0xFF shl 24)
+
+    /** Always resets the shader AND the alpha, so a fill can never inherit a see-through paint. */
+    private fun fill(c: Canvas, col: Int) {
+        paint.shader = null
+        paint.color = col
+        c.drawPath(path, paint)
+    }
+
+    private fun fillA(c: Canvas, col: Int, a: Int) {
+        paint.shader = null
+        paint.color = Color.argb(a, Color.red(col), Color.green(col), Color.blue(col))
+        c.drawPath(path, paint)
+    }
+
+    private fun outline(c: Canvas, wd: Float) {
+        linePaint.color = Color.BLACK
+        linePaint.strokeWidth = wd
+        c.drawPath(path, linePaint)
+    }
+
+    // ---------- lightning ----------
+    private fun buildBolt(x0: Float, y0: Float, x1: Float, y1: Float, seg: Int, amp: Float, p: Path) {
+        val dx = x1 - x0
+        val dy = y1 - y0
+        val len = max(1f, hypot(dx, dy))
+        val nx = -dy / len
+        val ny = dx / len
+        p.reset()
+        p.moveTo(x0, y0)
+        bpx[0] = x0; bpy[0] = y0
+        for (i in 1..seg) {
+            val f = i.toFloat() / seg
+            val off = if (i == seg) 0f else (rng.nextFloat() - 0.5f) * 2f * amp
+            val x = x0 + dx * f + nx * off
+            val y = y0 + dy * f + ny * off
+            p.lineTo(x, y)
+            bpx[i] = x; bpy[i] = y
+        }
+    }
+
+    private fun strokeBolt(c: Canvas, a: Float, wd: Float) {
+        strokeP.color = Color.argb(al(0.6f * a), 0, 0, 0)
+        strokeP.strokeWidth = wd * 4.4f
+        c.drawPath(boltPath, strokeP)
+        strokeP.color = Color.argb(al(0.95f * a), 255, 210, 63)
+        strokeP.strokeWidth = wd * 2.5f
+        c.drawPath(boltPath, strokeP)
+        strokeP.color = Color.argb(al(a), 255, 255, 255)
+        strokeP.strokeWidth = wd
+        c.drawPath(boltPath, strokeP)
+    }
+
+    private fun drawBolt(c: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, seed: Long, a: Float, wd: Float) {
+        if (a <= 0f) return
+        rng.setSeed(seed)
+        val len = hypot(x1 - x0, y1 - y0)
+        buildBolt(x0, y0, x1, y1, 14, len * 0.055f, boltPath)
+        strokeBolt(c, a, wd)
+        val base = Math.atan2((y1 - y0).toDouble(), (x1 - x0).toDouble()).toFloat()
+        for (b in 0 until 2) {
+            val k = 3 + b * 5 + rng.nextInt(3)
+            val sx = bpx[k]
+            val sy = bpy[k]
+            val ang = base + (if (b == 0) 0.6f else -0.6f) * (0.6f + rng.nextFloat() * 0.6f)
+            buildBolt(sx, sy, sx + cos(ang) * len * 0.28f, sy + sin(ang) * len * 0.28f, 6, len * 0.03f, boltPath)
+            strokeBolt(c, a * 0.85f, wd * 0.55f)
+        }
+    }
+
+    private fun set4(o: FloatArray, a: Float, b: Float, e: Float, f: Float) {
+        o[0] = a; o[1] = b; o[2] = e; o[3] = f
+    }
+
+    private fun boltCount(st: TStyle): Int = when (st) {
+        TStyle.BARS -> 2
+        TStyle.SPLIT -> 3
+        TStyle.BLINDS -> 3
+        TStyle.BURST -> 6
+    }
+
+    private fun boltEnds(st: TStyle, i: Int, out: FloatArray) {
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        when (st) {
+            TStyle.BARS ->
+                if (i == 0) set4(out, 0f, h * 0.05f, w, h * 0.95f) else set4(out, w, h * 0.05f, 0f, h * 0.95f)
+            TStyle.SPLIT -> {
+                val x = w / 2f + (i - 1) * w * 0.07f
+                set4(out, x + h * 0.05f, -8f, x - h * 0.05f, h + 8f)
+            }
+            TStyle.BLINDS -> {
+                val y = h * (i + 1) / 4f
+                if (i % 2 == 0) set4(out, -8f, y, w + 8f, y + h * 0.04f) else set4(out, w + 8f, y, -8f, y - h * 0.04f)
+            }
+            TStyle.BURST -> {
+                val a = 0.52f + i * 1.0472f
+                val r = hypot(w, h) * 0.5f
+                set4(out, w / 2f, h / 2f, w / 2f + cos(a) * r, h / 2f + sin(a) * r)
+            }
+        }
+    }
+
+    /** Shockwave ring, flying sparks and crackling lightning at the moment the plates clash. */
+    private fun impactFx(c: Canvas, t: Float, cs: Float, ce: Float, st: TStyle) {
+        val tt = t - cs
+        val fade = ((ce - t) / 0.12f).coerceIn(0f, 1f)
+        if (tt < 0f || fade <= 0f) return
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+
+        val sp = tt / 0.45f
+        if (sp < 1f) {
+            val r = easeOut(sp) * hypot(cx, cy)
+            val a = 1f - sp
+            strokeP.color = Color.argb(al(a), 0, 0, 0)
+            strokeP.strokeWidth = h * 0.05f * a + 6f
+            c.drawCircle(cx, cy, r, strokeP)
+            strokeP.color = Color.argb(al(a), 255, 255, 255)
+            strokeP.strokeWidth = h * 0.03f * a + 2f
+            c.drawCircle(cx, cy, r, strokeP)
+        }
+
+        val kp = tt / 0.55f
+        if (kp < 1f) {
+            for (i in 0 until 16) {
+                val ang = i * 0.3927f + ((i * 37) % 7) * 0.11f
+                val d0 = easeOut(kp) * h * (0.18f + 0.34f * (((i * 5) % 7) / 7f))
+                val ln = h * 0.06f * (1f - kp)
+                val x0 = cx + cos(ang) * d0
+                val y0 = cy + sin(ang) * d0
+                strokeP.color = if (i % 2 == 0) Color.WHITE else 0xFFFFD23F.toInt()
+                strokeP.strokeWidth = h * 0.007f
+                c.drawLine(x0, y0, x0 + cos(ang) * ln, y0 + sin(ang) * ln, strokeP)
+            }
+        }
+
+        val q = (tt * 24f).toInt()
+        val n = boltCount(st)
+        val wd = max(2.5f, h * 0.0055f)
+        if (tt < 0.6f) {
+            val dim = if (q % 3 == 2) 0.45f else 1f
+            for (i in 0 until n) {
+                boltEnds(st, i, ends)
+                drawBolt(c, ends[0], ends[1], ends[2], ends[3], q * 131L + i * 977L + 17L, dim * fade, wd)
+            }
+        } else if (q % 8 < 3) {
+            val i = (q / 8) % n
+            boltEnds(st, i, ends)
+            drawBolt(c, ends[0], ends[1], ends[2], ends[3], q * 131L + i * 977L + 17L, 0.8f * fade, wd)
+        }
+    }
+
+    private fun scanlines(c: Canvas, a: Float) {
+        if (a <= 0f) return
+        val w = bw.toFloat()
+        val h = bh.toFloat()
+        val step = max(4f, h / 160f)
+        val n = (h / step).toInt() + 1
+        if (scan.size != n * 4) scan = FloatArray(n * 4)
+        for (i in 0 until n) {
+            val y = i * step + step * 0.5f
+            scan[i * 4] = 0f; scan[i * 4 + 1] = y; scan[i * 4 + 2] = w; scan[i * 4 + 3] = y
+        }
+        linePaint.color = Color.argb(al(0.28f * a), 0, 0, 0)
+        linePaint.strokeWidth = step * 0.38f
+        c.drawLines(scan, linePaint)
+    }
+
     // ---------- main draw ----------
     private fun draw(c: Canvas, t: Float, sp: Spot) {
         val h = bh.toFloat()
@@ -607,23 +801,33 @@ class TransitionOverlay(
         val outStart = if (sp.kind == SpotKind.OUTRO) 1000f else sp.coverAfter
         val cs = if (sp.kind == SpotKind.INTRO) 0f else -sp.coverBefore
         val ce = if (sp.kind == SpotKind.OUTRO) 1000f else sp.coverAfter
+        val tt = t - cs
 
+        // screen shake on impact
+        val shk = if (tt in 0f..0.6f) exp(-tt * 8f) else 0f
+        c.save()
+        if (shk > 0.02f) c.translate(sin(tt * 140f) * h * 0.008f * shk, cos(tt * 113f) * h * 0.006f * shk)
         when (sp.style) {
             TStyle.BARS -> drawBars(c, t, inStart, outStart)
             TStyle.SPLIT -> drawSplit(c, t, inStart, outStart, cs)
             TStyle.BLINDS -> drawBlinds(c, t, inStart, outStart)
             TStyle.BURST -> drawBurst(c, t, inStart, outStart)
         }
+        c.restore()
 
-        if (sp.style != TStyle.BURST) {
-            val a = min((t - cs) / 0.15f, (ce - t) / 0.15f).coerceIn(0f, 1f)
-            speedLines(c, t, a, h * 0.21f)
-        }
+        val cov = min((t - cs) / 0.15f, (ce - t) / 0.15f).coerceIn(0f, 1f)
+        if (sp.style != TStyle.BURST) speedLines(c, t, cov, h * 0.21f)
+        scanlines(c, cov)
+        impactFx(c, t, cs, ce, sp.style)
 
-        // impact flash the moment everything has landed
-        val fp = (t - cs) / 0.25f
-        if (fp in 0f..1f) {
-            c.drawColor(Color.argb(((1f - fp) * (1f - fp) * 205f).toInt(), 255, 255, 255))
+        // hard retro hit-flash: white, colour, half white
+        if (tt >= 0f && tt < 0.18f) {
+            when ((tt / 0.045f).toInt()) {
+                0 -> c.drawColor(Color.WHITE)
+                1 -> c.drawColor(opaque(colB))
+                2 -> c.drawColor(Color.argb(150, 255, 255, 255))
+                else -> {}
+            }
         }
 
         drawLabel(c, t, sp, cs, ce)
@@ -633,26 +837,24 @@ class TransitionOverlay(
         if (a <= 0f) return
         val w = bw.toFloat()
         val h = bh.toFloat()
-        paint.shader = null
         for (i in 0 until 9) {
             val spd = 0.30f + (i % 4) * 0.17f
             var ph = (i * 0.211f + t * spd) % 1f
             if (ph < 0f) ph += 1f
             val x = ph * (w + 2f * s) - s
-            val lw = w * (0.0025f + (i % 3) * 0.0022f)
+            val lw = w * (0.0035f + (i % 3) * 0.0026f)
             slantPoly(x, x + lw, 0f, h, h, s, path)
-            paint.color = Color.argb((60f * a).toInt(), 255, 255, 255)
-            c.drawPath(path, paint)
+            fillA(c, Color.WHITE, al(0.42f * a))
         }
     }
 
-    // ---------- BARS: 5 slanted bars from the top, 5 from the bottom ----------
+    // ---------- CLASH (bars): 5 slanted plates from the top, 5 from the bottom ----------
     private fun drawBars(c: Canvas, t: Float, inStart: Float, outStart: Float) {
         val w = bw.toFloat()
         val h = bh.toFloat()
         val s = h * 0.21f
         val sw = (w + s + 8f) / 10f
-        val sh = h * 0.012f
+        val ol = max(3f, h * 0.006f)
         for (k in 0 until 10) {
             val away = awayOf(t, inStart, outStart, elBars[k])
             if (away >= 1f) continue
@@ -662,44 +864,35 @@ class TransitionOverlay(
             val dy = -away * h * 1.02f * dir
             val u0 = -s / 2 - 4f + k * sw - 1.5f
             val u1 = u0 + sw + 3f
-            val base = if (top) colA else colB
+            val base = opaque(if (top) colA else colB)
 
             c.save()
             c.translate(dx, dy)
-            // soft shadow falling on the video beside the bar
-            slantPoly(u0 + sh * 2f, u1 + sh * 2f, 0f, h, h, s, path)
-            paint.color = Color.argb(34, 0, 0, 0)
-            c.drawPath(path, paint)
-            slantPoly(u0 + sh, u1 + sh, 0f, h, h, s, path)
-            paint.color = Color.argb(48, 0, 0, 0)
-            c.drawPath(path, paint)
-            // body with a light-to-dark gradient
+            // hard offset shadow
+            slantPoly(u0 + sw * 0.07f, u1 + sw * 0.07f, 0f, h, h, s, path)
+            fillA(c, Color.BLACK, 120)
+            // solid body
             slantPoly(u0, u1, 0f, h, h, s, path)
-            paint.shader = LinearGradient(
-                u0 - s / 2f, 0f, u1 + s / 2f, 0f,
-                mix(base, Color.WHITE, 0.16f), mix(base, Color.BLACK, 0.24f), Shader.TileMode.CLAMP
-            )
-            c.drawPath(path, paint)
-            paint.shader = null
-            // white pinstripe + catch-light on the left edge
-            slantPoly(u0 + sw * 0.16f, u0 + sw * 0.22f, 0f, h, h, s, path)
-            paint.color = Color.argb(190, 255, 255, 255)
-            c.drawPath(path, paint)
-            slantPoly(u0, u0 + 3f, 0f, h, h, s, path)
-            paint.color = Color.argb(110, 255, 255, 255)
-            c.drawPath(path, paint)
-            // bright leading edge while it moves
+            fill(c, base)
+            // dark trailing stripe + bright catch-light stripe (flat, retro)
+            slantPoly(u1 - sw * 0.24f, u1, 0f, h, h, s, path)
+            fill(c, mix(base, Color.BLACK, 0.35f))
+            slantPoly(u0 + sw * 0.12f, u0 + sw * 0.21f, 0f, h, h, s, path)
+            fill(c, mix(base, Color.WHITE, 0.6f))
+            // chunky black outline
+            slantPoly(u0, u1, 0f, h, h, s, path)
+            outline(c, ol)
+            // white-hot leading edge while it moves
             val glow = min(1f, away * 8f)
             if (glow > 0f) {
-                if (top) slantPoly(u0, u1, h - 9f, h, h, s, path) else slantPoly(u0, u1, 0f, 9f, h, s, path)
-                paint.color = Color.argb((220f * glow).toInt(), 255, 255, 255)
-                c.drawPath(path, paint)
+                if (top) slantPoly(u0, u1, h - 14f, h, h, s, path) else slantPoly(u0, u1, 0f, 14f, h, s, path)
+                fillA(c, Color.WHITE, al(glow))
             }
             c.restore()
         }
     }
 
-    // ---------- SPLIT: two layered halves slam together along a slanted seam ----------
+    // ---------- VERSUS (split): two layered halves slam together along a slanted seam ----------
     private fun drawSplit(c: Canvas, t: Float, inStart: Float, outStart: Float, cs: Float) {
         val w = bw.toFloat()
         val h = bh.toFloat()
@@ -709,13 +902,14 @@ class TransitionOverlay(
         val stripe = w * 0.05f
         val xl = -s - 24f
         val xr = w + s + 24f
+        val ol = max(3f, h * 0.006f)
         for (i in 0 until 4) {
             val away = awayOf(t, inStart, outStart, elSplit[i])
             if (away >= 1f) continue
             val left = i % 2 == 0
             val front = i >= 2
             val pull = if (front) stripe / 2f else -3f
-            val col = if (front) colA else colB
+            val col = opaque(if (front) colA else colB)
 
             path.reset()
             if (left) {
@@ -735,38 +929,22 @@ class TransitionOverlay(
             c.translate(if (left) -away * travel else away * travel, 0f)
             if (front) {
                 c.save()
-                c.translate(if (left) 16f else -16f, 0f)
-                paint.color = Color.argb(60, 0, 0, 0)
-                c.drawPath(path, paint)
+                c.translate(if (left) 18f else -18f, 0f)
+                fillA(c, Color.BLACK, 120)
                 c.restore()
             }
-            paint.shader = if (left) {
-                LinearGradient(0f, 0f, cx, 0f, mix(col, Color.BLACK, 0.22f), mix(col, Color.WHITE, 0.12f), Shader.TileMode.CLAMP)
-            } else {
-                LinearGradient(cx, 0f, w, 0f, mix(col, Color.WHITE, 0.12f), mix(col, Color.BLACK, 0.22f), Shader.TileMode.CLAMP)
-            }
-            c.drawPath(path, paint)
-            paint.shader = null
+            fill(c, if (front) col else mix(col, Color.BLACK, 0.3f))
+            outline(c, ol)
             if (front) {
-                if (left) slantPoly(cx - pull - 5f, cx - pull, 0f, h, h, s, path)
-                else slantPoly(cx + pull, cx + pull + 5f, 0f, h, h, s, path)
-                paint.color = Color.argb(235, 255, 255, 255)
-                c.drawPath(path, paint)
+                if (left) slantPoly(cx - pull - ol * 2.5f, cx - pull, 0f, h, h, s, path)
+                else slantPoly(cx + pull, cx + pull + ol * 2.5f, 0f, h, h, s, path)
+                fill(c, Color.WHITE)
             }
             c.restore()
         }
-        // light beam along the seam when the halves meet
-        val bp = (t - cs) / 0.4f
-        if (bp in 0f..1f) {
-            val half = w * (0.01f + 0.05f * bp)
-            slantPoly(cx - half, cx + half, 0f, h, h, s, path)
-            val q = 1f - bp
-            paint.color = Color.argb((200f * q * q).toInt(), 255, 255, 255)
-            c.drawPath(path, paint)
-        }
     }
 
-    // ---------- BLINDS: six slanted slabs sliding in alternately from left and right ----------
+    // ---------- STRIKE (blinds): six slanted slabs slamming in alternately from left and right ----------
     private fun drawBlinds(c: Canvas, t: Float, inStart: Float, outStart: Float) {
         val w = bw.toFloat()
         val h = bh.toFloat()
@@ -776,38 +954,44 @@ class TransitionOverlay(
         val travel = w + s2 + 24f
         val xl = -s2 - 12f
         val xr = w + 12f
+        val ol = max(3f, h * 0.006f)
         for (i in 0 until n) {
             val away = awayOf(t, inStart, outStart, elBlinds[i])
             if (away >= 1f) continue
             val fromLeft = i % 2 == 0
             val y0 = i * rowH - 1f
             val y1 = (i + 1) * rowH + 1f
-            val base = if (i % 2 == 0) colA else colB
+            val base = opaque(if (i % 2 == 0) colA else colB)
             c.save()
             c.translate(if (fromLeft) -away * travel else away * travel, 0f)
-            // shadow below the slab
+            // hard shadow below the slab
             c.save()
-            c.translate(0f, rowH * 0.07f)
+            c.translate(0f, rowH * 0.08f)
             hBand(xl, xr, y0, y1, y0, y1, s2, path)
-            paint.color = Color.argb(60, 0, 0, 0)
-            c.drawPath(path, paint)
+            fillA(c, Color.BLACK, 120)
             c.restore()
-            // body
+            // solid body + light top stripe + dark bottom stripe
             hBand(xl, xr, y0, y1, y0, y1, s2, path)
-            paint.shader = LinearGradient(
-                0f, y0, 0f, y1, mix(base, Color.WHITE, 0.18f), mix(base, Color.BLACK, 0.2f), Shader.TileMode.CLAMP
-            )
-            c.drawPath(path, paint)
-            paint.shader = null
-            // white stripe near the bottom edge
+            fill(c, base)
+            hBand(xl, xr, y0 + rowH * 0.10f, y0 + rowH * 0.18f, y0, y1, s2, path)
+            fill(c, mix(base, Color.WHITE, 0.55f))
+            hBand(xl, xr, y1 - rowH * 0.30f, y1, y0, y1, s2, path)
+            fill(c, mix(base, Color.BLACK, 0.3f))
             hBand(xl, xr, y1 - rowH * 0.16f, y1 - rowH * 0.11f, y0, y1, s2, path)
-            paint.color = Color.argb(200, 255, 255, 255)
-            c.drawPath(path, paint)
+            fill(c, Color.WHITE)
+            hBand(xl, xr, y0, y1, y0, y1, s2, path)
+            outline(c, ol)
+            // white-hot leading tip while sliding
+            val glow = min(1f, away * 8f)
+            if (glow > 0f) {
+                if (fromLeft) hBand(xr - 30f, xr, y0, y1, y0, y1, s2, path) else hBand(xl, xl + 30f, y0, y1, y0, y1, s2, path)
+                fillA(c, Color.WHITE, al(glow))
+            }
             c.restore()
         }
     }
 
-    // ---------- BURST: two concentric discs with a rotating sunburst ----------
+    // ---------- THUNDER (burst): two discs with a flat retro sunburst ----------
     private fun drawBurst(c: Canvas, t: Float, inStart: Float, outStart: Float) {
         val w = bw.toFloat()
         val h = bh.toFloat()
@@ -818,20 +1002,17 @@ class TransitionOverlay(
             val away = awayOf(t, inStart, outStart, elBurst[i])
             val r = rMax * (1f - away)
             if (r < 2f) continue
-            val base = if (i == 0) colB else colA
-            paint.shader = RadialGradient(
-                cx, cy, r, mix(base, Color.WHITE, 0.2f), mix(base, Color.BLACK, 0.28f), Shader.TileMode.CLAMP
-            )
-            c.drawCircle(cx, cy, r, paint)
+            val base = opaque(if (i == 0) colB else colA)
             paint.shader = null
+            paint.color = if (i == 0) mix(base, Color.BLACK, 0.25f) else base
+            c.drawCircle(cx, cy, r, paint)
             if (i == 1) {
                 clip.reset()
                 clip.addCircle(cx, cy, r, Path.Direction.CW)
                 c.save()
                 c.clipPath(clip)
-                val rot = t * 0.4f
-                val nW = 16
-                paint.color = Color.argb(46, 255, 255, 255)
+                val rot = t * 0.9f
+                val nW = 20
                 for (j in 0 until nW) {
                     val a0 = rot + j * 6.2831855f / nW
                     val a1 = a0 + 3.1415927f / nW
@@ -840,20 +1021,21 @@ class TransitionOverlay(
                     path.lineTo(cx + rMax * 1.3f * cos(a0), cy + rMax * 1.3f * sin(a0))
                     path.lineTo(cx + rMax * 1.3f * cos(a1), cy + rMax * 1.3f * sin(a1))
                     path.close()
-                    c.drawPath(path, paint)
+                    fill(c, mix(base, Color.WHITE, 0.28f))
                 }
                 c.restore()
             }
-            // bright rim
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = h * 0.008f
-            paint.color = Color.argb(200, 255, 255, 255)
-            c.drawCircle(cx, cy, r, paint)
-            paint.style = Paint.Style.FILL
+            // chunky black rim with a white inner ring
+            linePaint.color = Color.BLACK
+            linePaint.strokeWidth = h * 0.016f
+            c.drawCircle(cx, cy, r, linePaint)
+            linePaint.color = Color.WHITE
+            linePaint.strokeWidth = h * 0.006f
+            c.drawCircle(cx, cy, r - h * 0.012f, linePaint)
         }
     }
 
-    // ---------- label: big italic letters slamming in one by one ----------
+    // ---------- label: big italic arcade letters slamming in one by one ----------
     private fun fitSize(txt: String, maxW: Float): Float {
         tFill.textSize = 100f
         val wid100 = tFill.measureText(txt) + 5f * max(0, txt.length - 1)
@@ -868,7 +1050,6 @@ class TransitionOverlay(
         val w = bw.toFloat()
         val h = bh.toFloat()
 
-        // one line, or two lines when that lets the letters be a lot bigger (portrait video)
         var lines = listOf(sp.label)
         var size = fitSize(sp.label, w * 0.86f)
         val mid = sp.label.length / 2
@@ -897,13 +1078,17 @@ class TransitionOverlay(
         val shx = sin(tt * 110f) * size * 0.03f * decay
         val shy = cos(tt * 93f) * size * 0.02f * decay
         val pulse = 1f + 0.012f * sin(tt * 7f)
-        val ext = size * 0.02f
-        val extColor = mix(colB, Color.BLACK, 0.55f)
-        val glowColor = mix(colA, Color.WHITE, 0.35f)
-        tFill.shader = LinearGradient(
-            0f, -capH / 2f, 0f, capH / 2f, Color.WHITE, 0xFFFFE08A.toInt(), Shader.TileMode.CLAMP
+        val ext = size * 0.025f
+        val extColor = mix(opaque(colB), Color.BLACK, 0.5f)
+        val gh = size * (0.012f + 0.05f * decay)
+        // hard-split chrome face: white top, yellow bottom
+        val face = LinearGradient(
+            0f, -capH / 2f, 0f, capH / 2f,
+            intArrayOf(Color.WHITE, Color.WHITE, 0xFFFFD23F.toInt(), 0xFFFFD23F.toInt()),
+            floatArrayOf(0f, 0.5f, 0.5f, 1f), Shader.TileMode.CLAMP
         )
-        tLine.strokeWidth = size * 0.11f
+        tLine.strokeWidth = size * 0.13f
+        tLine.clearShadowLayer()
 
         var idx = 0
         for (li in lines.indices) {
@@ -922,8 +1107,7 @@ class TransitionOverlay(
                     if (p > 0f) {
                         val sc = (1f + 1.4f * (1f - easeOutBack(p))) * pulse * (1f + 0.9f * easeIn(exitP))
                         val rot = (1f - easeOut(p)) * (if (i % 2 == 0) -12f else 12f)
-                        val al = min(1f, p * 4f) * (1f - exitP)
-                        val a255 = (al * 255f).toInt()
+                        val al255 = (min(1f, p * 4f) * (1f - exitP) * 255f).toInt()
                         val s = ch.toString()
                         val dx0 = -wc / 2f
                         val dy0 = capH / 2f
@@ -931,17 +1115,21 @@ class TransitionOverlay(
                         c.translate(x + wc / 2f + shx, baseY - capH / 2f + shy)
                         c.scale(sc, sc)
                         c.rotate(rot)
-                        // chunky 3D extrusion
-                        tLine.clearShadowLayer()
-                        tLine.color = Color.argb(a255, Color.red(extColor), Color.green(extColor), Color.blue(extColor))
-                        for (d in 4 downTo 1) c.drawText(s, dx0 + d * ext, dy0 + d * ext, tLine)
-                        // dark outline with a soft glow
-                        tLine.setShadowLayer(size * 0.22f, 0f, 0f, glowColor)
-                        tLine.color = Color.argb(a255, 14, 16, 24)
+                        // chunky hard extrusion
+                        tLine.color = Color.argb(al255, Color.red(extColor), Color.green(extColor), Color.blue(extColor))
+                        for (d in 6 downTo 1) c.drawText(s, dx0 + d * ext, dy0 + d * ext, tLine)
+                        // thick black outline
+                        tLine.color = Color.argb(al255, 0, 0, 0)
                         c.drawText(s, dx0, dy0, tLine)
-                        tLine.clearShadowLayer()
-                        // white-to-warm face
-                        tFill.alpha = a255
+                        // cyan / magenta misregistration ghosts (decays after the slam)
+                        tFill.shader = null
+                        tFill.color = Color.argb((al255 * 0.8f).toInt(), 0, 240, 255)
+                        c.drawText(s, dx0 + gh, dy0, tFill)
+                        tFill.color = Color.argb((al255 * 0.8f).toInt(), 255, 0, 150)
+                        c.drawText(s, dx0 - gh, dy0, tFill)
+                        // chrome face
+                        tFill.shader = face
+                        tFill.alpha = al255
                         c.drawText(s, dx0, dy0, tFill)
                         c.restore()
                     }
@@ -952,6 +1140,107 @@ class TransitionOverlay(
         }
         tFill.shader = null
         tFill.alpha = 255
+    }
+}
+
+/** Small 16:9 player that runs the real transition drawing over a fake video so it can be previewed. */
+class TransitionPreviewView(ctx: Context) : View(ctx) {
+    private var overlay: TransitionOverlay? = null
+    private var spot: Spot? = null
+    private var t = 0f
+    private var anim: ValueAnimator? = null
+    private var token = 0
+    private val bg = Paint()
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+    private val clipP = Path()
+    private var shA: LinearGradient? = null
+    private var shB: LinearGradient? = null
+
+    override fun onMeasure(wSpec: Int, hSpec: Int) {
+        val w = MeasureSpec.getSize(wSpec)
+        setMeasuredDimension(w, w * 9 / 16)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        shA = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(), 0xFF1E3A8A.toInt(), 0xFF7C3AED.toInt(), Shader.TileMode.CLAMP)
+        shB = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(), 0xFF047857.toInt(), 0xFFF59E0B.toInt(), Shader.TileMode.CLAMP)
+        clipP.reset()
+        clipP.addRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), 24f, 24f, Path.Direction.CW)
+        hint.textSize = h * 0.07f
+    }
+
+    fun stop() {
+        token++
+        anim?.cancel()
+        anim = null
+    }
+
+    /** Plays the spots one after another; the cut (t = 0) swaps the fake clip behind the overlay. */
+    fun play(spots: List<Spot>, inS: Float, outS: Float, colA: Int, colB: Int) {
+        stop()
+        if (width < 2 || height < 2 || spots.isEmpty()) return
+        val my = token
+        var i = 0
+        fun next() {
+            if (my != token) return
+            if (i >= spots.size) {
+                spot = null
+                overlay = null
+                invalidate()
+                return
+            }
+            val sp = spots[i++]
+            overlay = TransitionOverlay(width, height, inS, outS, colA, colB, 0f, null, null)
+            spot = sp
+            val t0 = if (sp.kind == SpotKind.INTRO) 0f else -(sp.coverBefore + inS) - 0.05f
+            val t1 = sp.coverAfter + outS + 0.3f
+            t = t0
+            val a = ValueAnimator.ofFloat(t0, t1)
+            a.duration = ((t1 - t0) * 1000f).toLong().coerceAtLeast(200L)
+            a.interpolator = LinearInterpolator()
+            a.addUpdateListener {
+                t = it.animatedValue as Float
+                invalidate()
+            }
+            a.addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (my == token) next()
+                }
+            })
+            anim = a
+            a.start()
+        }
+        next()
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val sp = spot
+        val ov = overlay
+        c.save()
+        c.clipPath(clipP)
+        bg.shader = if (sp != null && t >= 0f) shB else shA
+        c.drawRect(0f, 0f, w, h, bg)
+        if (sp != null && ov != null) {
+            val ph = ((t * 0.3f) % 1f + 1f) % 1f
+            dot.color = 0x66FFFFFF
+            c.drawCircle(w * (0.15f + 0.7f * ph), h * 0.62f, h * 0.16f, dot)
+            ov.drawPreview(c, t, sp)
+        } else {
+            c.drawText("Tap a preview button", w / 2f, h / 2f + hint.textSize / 3f, hint)
+        }
+        c.restore()
+    }
+
+    override fun onDetachedFromWindow() {
+        stop()
+        super.onDetachedFromWindow()
     }
 }
 
@@ -1226,6 +1515,7 @@ class MainActivity : ComponentActivity() {
     private var outroOn = true
     private lateinit var introEdit: EditText
     private lateinit var outroEdit: EditText
+    private lateinit var preview: TransitionPreviewView
     private var fillStats = FillStats()
     private var transformer: Transformer? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -1492,7 +1782,7 @@ class MainActivity : ComponentActivity() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "Join clips with sports-style transitions"
+            text = "Join clips with retro battle-style transitions"
             textSize = 14f
             setTextColor(GRAY)
         })
@@ -1511,7 +1801,7 @@ class MainActivity : ComponentActivity() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
         style.addView(
-            chipRow(listOf("Mix", "Bars", "Split", "Blinds", "Burst"), styleChoice) { styleChoice = it },
+            chipRow(listOf("Mix", "Clash", "Versus", "Strike", "Thunder"), styleChoice) { styleChoice = it },
             lp(10)
         )
         style.addView(slider("Bars in: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { inS = 0.2f + it * 0.1f }, lp(10))
@@ -1519,6 +1809,15 @@ class MainActivity : ComponentActivity() {
         style.addView(slider("Bars out: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { outS = 0.2f + it * 0.1f }, lp(10))
         style.addView(colorRow("Top bars", colTop) { colTop = it }, lp(8))
         style.addView(colorRow("Bottom bars", colBottom) { colBottom = it }, lp(0))
+        preview = TransitionPreviewView(this)
+        style.addView(preview, lp(14))
+        val prevRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val half = { m: Int ->
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(m) }
+        }
+        prevRow.addView(pill("▶  Transition", ACCENT).apply { setOnClickListener { previewTransition() } }, half(0))
+        prevRow.addView(pill("▶  Intro", ACCENT).apply { setOnClickListener { previewIntro() } }, half(8))
+        style.addView(prevRow, lp(8))
         root.addView(style, lp(14))
 
         val extras = card()
@@ -1546,6 +1845,24 @@ class MainActivity : ComponentActivity() {
 
         setContentView(scroll)
         renderList()
+    }
+
+    private fun previewTransition() {
+        val styles = TStyle.values()
+        val picks = if (styleChoice == 0) styles.toList() else listOf(styles[styleChoice - 1])
+        val spots = picks.mapIndexed { i, st -> Spot(st, labelFor(st, i + 2), SpotKind.CUT, holdS / 2, holdS / 2) }
+        preview.play(spots, inS, outS, colTop, colBottom)
+    }
+
+    private fun previewIntro() {
+        val st = if (styleChoice == 0) TStyle.BURST else TStyle.values()[styleChoice - 1]
+        val text = introEdit.text.toString().trim().uppercase().ifEmpty { "LET'S START!" }
+        preview.play(listOf(Spot(st, text, SpotKind.INTRO, 0f, max(holdS, 1.4f))), inS, outS, colTop, colBottom)
+    }
+
+    override fun onPause() {
+        preview.stop()
+        super.onPause()
     }
 
     private fun fmt(ms: Long): String {
