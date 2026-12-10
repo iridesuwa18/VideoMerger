@@ -10,6 +10,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -18,12 +19,18 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.InputFilter
+import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -95,18 +102,24 @@ class SatValView(ctx: Context) : View(ctx) {
 }
 
 /**
- * Sports-style transition for ONE clip. Draws the end of the junction after this clip
- * (atEnd) and/or the start of the junction before it (atStart).
- * 5 slanted bars drop in from the top (left to right, one by one), then 5 rise in from the
- * bottom, they cover the screen, hold, then all leave together while zooming.
+ * Sports-style transition for ONE clip. Draws the tail of the junction after this clip
+ * (atEnd) and/or the head of the junction before it (atStart).
+ *
+ * Timeline around a cut (t = 0 is the cut, always hidden under full cover):
+ *   [-(hold/2 + inS) .. -hold/2]  bars slide IN (5 from the top, then 5 from the bottom)
+ *   [-hold/2 .. +hold/2]          screen fully covered
+ *   [+hold/2 .. +hold/2 + outS]   bars slide back OUT the way they came, revealing the next clip
+ *
+ * The bitmap is exactly the output video size so it fills the whole frame.
  * Times are measured from the first frame this overlay sees, so it works whether the
  * exporter reports clip-relative or timeline timestamps.
  */
 class BarsTransitionOverlay(
     videoW: Int,
     videoH: Int,
+    private val inS: Float,
     private val holdS: Float,
-    speed: Float,
+    private val outS: Float,
     private val colorTop: Int,
     private val colorBottom: Int,
     private val clipDurS: Float,
@@ -114,16 +127,17 @@ class BarsTransitionOverlay(
     private val atEnd: Boolean
 ) : BitmapOverlay() {
 
-    private val barDur = 0.35f / speed
-    private val stagger = 0.08f / speed
-    private val groupGap = 0.5f / speed
-    private val exitLen = 0.7f / speed
+    // Each phase (in / out) is split the same way: gap between groups + 4 staggers + one bar's travel.
+    private val inBar = 0.45f * inS
+    private val inStagger = 0.075f * inS
+    private val inGroupGap = 0.25f * inS
+    private val outBar = 0.45f * outS
+    private val outStagger = 0.075f * outS
+    private val outGroupGap = 0.25f * outS
 
-    private val entryLen = groupGap + 4 * stagger + barDur
-    private val bmpScale = min(1f, 1280f / max(videoW, videoH))
-    private val bw = max(2, (videoW * bmpScale).toInt())
-    private val bh = max(2, (videoH * bmpScale).toInt())
-    private val empty: Bitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+    private val bw = max(2, videoW)
+    private val bh = max(2, videoH)
+    private val empty: Bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
     private val frames = arrayOf(
         Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888),
         Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
@@ -142,14 +156,14 @@ class BarsTransitionOverlay(
         calls++
         if (firstPtUs < 0) firstPtUs = presentationTimeUs
         val local = (presentationTimeUs - firstPtUs) / 1_000_000f
-        val lo = -(holdS / 2 + entryLen) - 0.05f
-        val hi = holdS / 2 + exitLen + 0.05f
+        val headEnd = holdS / 2 + outS + 0.05f
+        val tailStart = -(holdS / 2 + inS) - 0.05f
         var t: Float? = null
-        if (atEnd) {
+        if (atStart && local <= headEnd) t = local
+        if (t == null && atEnd) {
             val te = local - clipDurS
-            if (te >= lo) t = te
+            if (te >= tailStart) t = te
         }
-        if (t == null && atStart && local <= hi) t = local
         if (t == null) return empty
         drawn++
         flip = 1 - flip
@@ -160,35 +174,27 @@ class BarsTransitionOverlay(
     }
 
     private fun easeOut(p: Float): Float { val q = 1f - p; return 1f - q * q * q }
-    private fun easeIn(p: Float): Float = p * p * p
+    private fun easeInOut(p: Float): Float =
+        if (p < 0.5f) 4f * p * p * p else { val q = -2f * p + 2f; 1f - q * q * q / 2f }
 
     private fun draw(c: Canvas, t: Float) {
         val w = bw.toFloat()
         val h = bh.toFloat()
         val s = h * 0.21f
         val sw = (w + s + 8f) / 10f
-        val e0 = -holdS / 2 - entryLen
-        val exitStart = holdS / 2
-
-        val x = ((t - exitStart) / exitLen).coerceIn(0f, 1f)
-        val ex = easeIn(x)
-        val zoom = 1f + 1.1f * ex
-        val exitShift = h * 1.15f * ex
-        val fade = if (x > 0.6f) 1f - (x - 0.6f) / 0.4f else 1f
-
-        val layer = if (fade < 1f) c.saveLayerAlpha(0f, 0f, w, h, (fade * 255).toInt()) else c.save()
-        c.translate(w / 2, h / 2)
-        c.scale(zoom, zoom)
-        c.translate(-w / 2, -h / 2)
+        val inStart = -holdS / 2 - inS
+        val outStart = holdS / 2
 
         for (k in 0 until 10) {
             val top = k % 2 == 0
             val idx = k / 2
-            val start = e0 + (if (top) 0f else groupGap) + idx * stagger
-            val p = ((t - start) / barDur).coerceIn(0f, 1f)
-            if (p <= 0f) continue
-            val e = easeOut(p)
-            val y = if (top) -(1f - e) * h * 1.1f - exitShift else (1f - e) * h * 1.1f + exitShift
+            val pin = ((t - (inStart + (if (top) 0f else inGroupGap) + idx * inStagger)) / inBar).coerceIn(0f, 1f)
+            if (pin <= 0f) continue
+            val pout = ((t - (outStart + (if (top) 0f else outGroupGap) + idx * outStagger)) / outBar).coerceIn(0f, 1f)
+            // 0 = fully covering, 1 = fully off screen
+            val away = (1f - easeOut(pin)) + easeInOut(pout)
+            if (away >= 1f) continue
+            val y = away * h * 1.1f * (if (top) -1f else 1f)
 
             val u0 = -s / 2 - 4f + k * sw - 1.5f
             val u1 = u0 + sw + 3f
@@ -205,7 +211,6 @@ class BarsTransitionOverlay(
             c.drawPath(path, paint)
             c.restore()
         }
-        c.restoreToCount(layer)
     }
 }
 
@@ -224,8 +229,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var listBox: LinearLayout
     private lateinit var status: TextView
     private lateinit var mergeBtn: Button
-    private var holdS = 1.5f
-    private var speed = 1.0f
+    private var inS = 1.0f
+    private var holdS = 1.0f
+    private var outS = 1.0f
     private var colTop = 0xFF0B1F3A.toInt()
     private var colBottom = 0xFFE63946.toInt()
     private var overlays: List<BarsTransitionOverlay> = emptyList()
@@ -291,6 +297,8 @@ class MainActivity : ComponentActivity() {
         return box
     }
 
+    private fun hexOf(c: Int) = "#%06X".format(c and 0xFFFFFF)
+
     private fun colorRow(label: String, initial: Int, onPick: (Int) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -300,22 +308,29 @@ class MainActivity : ComponentActivity() {
             TextView(this).apply { text = label; textSize = 15f; setTextColor(INK) },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        row.addView(
-            TextView(this).apply { text = "tap to change   "; textSize = 12f; setTextColor(GRAY) }
-        )
-        val chip = View(this)
         var cur = initial
+        val hexLabel = TextView(this).apply {
+            text = hexOf(cur) + "   "
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTextColor(GRAY)
+        }
+        row.addView(hexLabel)
+        val chip = View(this)
         fun paintChip() {
             chip.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(cur)
                 setStroke(dp(2), 0xFFBDBDBD.toInt())
             }
+            hexLabel.text = hexOf(cur) + "   "
         }
         paintChip()
-        chip.setOnClickListener {
+        val open = View.OnClickListener {
             pickColor(cur) { c -> cur = c; paintChip(); onPick(c) }
         }
+        chip.setOnClickListener(open)
+        hexLabel.setOnClickListener(open)
         row.addView(chip, LinearLayout.LayoutParams(dp(40), dp(40)))
         return row
     }
@@ -329,8 +344,27 @@ class MainActivity : ComponentActivity() {
         }
         val preview = View(this)
         val sv = SatValView(this).apply { hue = hsv[0]; sat = hsv[1]; value = hsv[2] }
+        val hexInput = EditText(this).apply {
+            setText(hexOf(initial))
+            typeface = Typeface.MONOSPACE
+            textSize = 18f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            filters = arrayOf(InputFilter.LengthFilter(7))
+            setSelectAllOnFocus(true)
+        }
+        var syncing = false
         fun current() = Color.HSVToColor(floatArrayOf(sv.hue, sv.sat, sv.value))
-        fun refresh() { preview.background = rounded(current(), 10, 0xFFBDBDBD.toInt()) }
+        fun refresh(updateHex: Boolean = true) {
+            preview.background = rounded(current(), 10, 0xFFBDBDBD.toInt())
+            if (updateHex) {
+                syncing = true
+                hexInput.setText(hexOf(current()))
+                syncing = false
+            }
+        }
         sv.onChange = { refresh() }
 
         val hueBar = SeekBar(this).apply {
@@ -345,6 +379,7 @@ class MainActivity : ComponentActivity() {
             ).apply { cornerRadius = dp(8).toFloat() }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
                     sv.hue = p.toFloat()
                     sv.invalidate()
                     refresh()
@@ -353,17 +388,41 @@ class MainActivity : ComponentActivity() {
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        refresh()
+
+        hexInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+            override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+            override fun afterTextChanged(e: Editable?) {
+                if (syncing) return
+                val txt = e?.toString()?.trim()?.removePrefix("#") ?: return
+                if (txt.length != 6) return
+                val parsed = try { Color.parseColor("#$txt") } catch (ex: Exception) { return }
+                val h = FloatArray(3)
+                Color.colorToHSV(parsed, h)
+                sv.hue = h[0]; sv.sat = h[1]; sv.value = h[2]
+                sv.invalidate()
+                hueBar.progress = h[0].toInt()
+                refresh(updateHex = false)
+            }
+        })
+
+        refresh(updateHex = false)
         box.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)))
         box.addView(hueBar, lp(14).apply { height = dp(36) })
         box.addView(preview, lp(14).apply { height = dp(36) })
+        box.addView(TextView(this).apply {
+            text = "Hex code"; textSize = 13f; setTextColor(GRAY)
+        }, lp(14))
+        box.addView(hexInput, lp(0))
 
-        AlertDialog.Builder(this)
+        val dlg = AlertDialog.Builder(this)
             .setTitle("Pick a colour")
-            .setView(box)
+            .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Select") { _, _ -> onPicked(current()) }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dlg.show()
     }
 
     // ---------- screen ----------
@@ -402,8 +461,9 @@ class MainActivity : ComponentActivity() {
             setTextColor(INK)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
-        style.addView(slider("Cover time: ", 35, 10, { "%.1fs".format(0.5f + it * 0.1f) }) { holdS = 0.5f + it * 0.1f }, lp(10))
-        style.addView(slider("Speed: ", 15, 5, { "%.1fx".format(0.5f + it * 0.1f) }) { speed = 0.5f + it * 0.1f }, lp(10))
+        style.addView(slider("Bars in: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { inS = 0.2f + it * 0.1f }, lp(10))
+        style.addView(slider("Hold (full cover): ", 30, 10, { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(10))
+        style.addView(slider("Bars out: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { outS = 0.2f + it * 0.1f }, lp(10))
         style.addView(colorRow("Top bars", colTop) { colTop = it }, lp(8))
         style.addView(colorRow("Bottom bars", colBottom) { colBottom = it }, lp(0))
         root.addView(style, lp(14))
@@ -565,7 +625,7 @@ class MainActivity : ComponentActivity() {
             val after = i < clips.size - 1 && c.transAfter
             if (before || after) {
                 val ov = BarsTransitionOverlay(
-                    w, h, holdS, speed, colTop, colBottom,
+                    w, h, inS, holdS, outS, colTop, colBottom,
                     c.durMs / 1000f, before, after
                 )
                 made.add(ov)
