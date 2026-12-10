@@ -162,6 +162,10 @@ object Fx {
     const val SLAM = 0.24f
     const val EXIT = 0.3f
 
+    /** Seconds each word of a multi-word label (split by '|') gets of the full-cover hold. */
+    fun wordSeg(nWords: Int, cs: Float, ce: Float): Float =
+        if (nWords <= 1) ce - cs else if (ce - cs > 100f) 1.1f else (ce - cs) / nWords
+
     fun elems(style: TStyle): List<Elem> = when (style) {
         TStyle.BARS -> (0 until 10).map { k ->
             val d = (if (k % 2 == 0) 0f else 0.25f) + (k / 2) * 0.075f
@@ -180,6 +184,8 @@ object Fx {
     }
 
     /** All sound cues for one transition moment. cutT = time of the cut on the final timeline. */
+    private fun wordSegFor(n: Int, cs: Float, ce: Float): Float = wordSeg(n, cs, ce)
+
     fun soundFor(sp: Spot, cutT: Float, inS: Float, outS: Float): List<SoundEvent> {
         val ev = ArrayList<SoundEvent>()
         val el = elems(sp.style)
@@ -207,13 +213,23 @@ object Fx {
             }
         }
 
-        // one soft keyboard-tap per letter, spread left to right
-        val label = sp.label
-        for (i in label.indices) {
-            if (label[i] == ' ') continue
-            val tk = coverStart + Fx.TEXT_DELAY + i * Fx.LETTER_STEP + Fx.SLAM * 0.55f
-            val pan = -0.6f + 1.2f * i / max(1, label.length - 1)
-            ev.add(SoundEvent(tk, SoundKind.TICK, 0.04f, pan, 0.5f, a = 1f + 0.03f * (i % 5)))
+        // each word: a thump from the 2nd word on, then one soft keyboard-tap per letter
+        val wordsL = sp.label.split('|')
+        val coverEnd = if (sp.kind == SpotKind.OUTRO) coverStart + 1000f else cutT + sp.coverAfter
+        val seg = wordSegFor(wordsL.size, coverStart, coverEnd)
+        for (k in wordsL.indices) {
+            val ws = coverStart + k * seg
+            if (k > 0) {
+                ev.add(SoundEvent(ws, SoundKind.THUMP, 0.5f, 0f, 0.7f))
+                ev.add(SoundEvent(ws, SoundKind.SWISH, 0.4f, 0f, 0.3f, a = 0f, b = 0.7f, c = 0.1f))
+            }
+            val label = wordsL[k]
+            for (i in label.indices) {
+                if (label[i] == ' ') continue
+                val tk = ws + Fx.TEXT_DELAY + i * Fx.LETTER_STEP + Fx.SLAM * 0.55f
+                val pan = -0.6f + 1.2f * i / max(1, label.length - 1)
+                ev.add(SoundEvent(tk, SoundKind.TICK, 0.04f, pan, 0.5f, a = 1f + 0.03f * (i % 5)))
+            }
         }
 
         if (sp.kind == SpotKind.OUTRO) {
@@ -614,6 +630,8 @@ class TransitionOverlay(
     private val bpx = FloatArray(20)
     private val bpy = FloatArray(20)
     private val ends = FloatArray(4)
+    private var boltGlow = 0xFFFFD23F.toInt()
+    private var boltAmp = 0.055f
     private var scan = FloatArray(0)
     private val strokeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND; strokeCap = Paint.Cap.ROUND
@@ -668,7 +686,7 @@ class TransitionOverlay(
         strokeP.color = Color.argb(al(0.6f * a), 0, 0, 0)
         strokeP.strokeWidth = wd * 4.4f
         c.drawPath(boltPath, strokeP)
-        strokeP.color = Color.argb(al(0.95f * a), 255, 210, 63)
+        strokeP.color = Color.argb(al(0.95f * a), Color.red(boltGlow), Color.green(boltGlow), Color.blue(boltGlow))
         strokeP.strokeWidth = wd * 2.5f
         c.drawPath(boltPath, strokeP)
         strokeP.color = Color.argb(al(a), 255, 255, 255)
@@ -680,7 +698,7 @@ class TransitionOverlay(
         if (a <= 0f) return
         rng.setSeed(seed)
         val len = hypot(x1 - x0, y1 - y0)
-        buildBolt(x0, y0, x1, y1, 14, len * 0.055f, boltPath)
+        buildBolt(x0, y0, x1, y1, 14, len * boltAmp, boltPath)
         strokeBolt(c, a, wd)
         val base = Math.atan2((y1 - y0).toDouble(), (x1 - x0).toDouble()).toFloat()
         for (b in 0 until 2) {
@@ -726,11 +744,24 @@ class TransitionOverlay(
         }
     }
 
-    /** Shockwave ring, flying sparks and crackling lightning at the moment the plates clash. */
-    private fun impactFx(c: Canvas, t: Float, cs: Float, ce: Float, st: TStyle) {
+    /**
+     * Shockwave ring, flying sparks and crackling lightning at the moment of a clash.
+     * mode 0 = classic yellow, 1 = jagged cyan (the "ROUND" word), 2 = thick hot strikes from the top (the "FIGHT" word).
+     */
+    private fun impactFx(c: Canvas, t: Float, cs: Float, ce: Float, st: TStyle, mode: Int, salt: Long) {
         val tt = t - cs
         val fade = ((ce - t) / 0.12f).coerceIn(0f, 1f)
         if (tt < 0f || fade <= 0f) return
+        boltGlow = when (mode) {
+            1 -> 0xFF3DDCFF.toInt()
+            2 -> 0xFFFF5A2B.toInt()
+            else -> 0xFFFFD23F.toInt()
+        }
+        boltAmp = when (mode) {
+            1 -> 0.08f
+            2 -> 0.035f
+            else -> 0.055f
+        }
         val w = bw.toFloat()
         val h = bh.toFloat()
         val cx = w / 2f
@@ -750,31 +781,35 @@ class TransitionOverlay(
 
         val kp = tt / 0.55f
         if (kp < 1f) {
-            for (i in 0 until 16) {
-                val ang = i * 0.3927f + ((i * 37) % 7) * 0.11f
+            val nSp = if (mode == 2) 24 else 16
+            for (i in 0 until nSp) {
+                val ang = i * (6.2831855f / nSp) + ((i * 37) % 7) * 0.11f
                 val d0 = easeOut(kp) * h * (0.18f + 0.34f * (((i * 5) % 7) / 7f))
                 val ln = h * 0.06f * (1f - kp)
                 val x0 = cx + cos(ang) * d0
                 val y0 = cy + sin(ang) * d0
-                strokeP.color = if (i % 2 == 0) Color.WHITE else 0xFFFFD23F.toInt()
+                strokeP.color = if (i % 2 == 0) Color.WHITE else boltGlow
                 strokeP.strokeWidth = h * 0.007f
                 c.drawLine(x0, y0, x0 + cos(ang) * ln, y0 + sin(ang) * ln, strokeP)
             }
         }
 
         val q = (tt * 24f).toInt()
-        val n = boltCount(st)
-        val wd = max(2.5f, h * 0.0055f)
-        if (tt < 0.6f) {
+        val n = if (mode == 2) 4 else boltCount(st)
+        val wd = max(2.5f, h * 0.0055f) * (if (mode == 2) 1.7f else 1f)
+        val strongT = if (mode == 2) 0.85f else 0.6f
+        if (tt < strongT) {
             val dim = if (q % 3 == 2) 0.45f else 1f
             for (i in 0 until n) {
-                boltEnds(st, i, ends)
-                drawBolt(c, ends[0], ends[1], ends[2], ends[3], q * 131L + i * 977L + 17L, dim * fade, wd)
+                if (mode == 2) set4(ends, w * (0.12f + 0.25f * i), -8f, w * 0.5f + (i - 1.5f) * w * 0.1f, h * 0.62f)
+                else boltEnds(st, i, ends)
+                drawBolt(c, ends[0], ends[1], ends[2], ends[3], q * 131L + i * 977L + 17L + salt, dim * fade, wd)
             }
         } else if (q % 8 < 3) {
             val i = (q / 8) % n
-            boltEnds(st, i, ends)
-            drawBolt(c, ends[0], ends[1], ends[2], ends[3], q * 131L + i * 977L + 17L, 0.8f * fade, wd)
+            if (mode == 2) set4(ends, w * (0.12f + 0.25f * i), -8f, w * 0.5f + (i - 1.5f) * w * 0.1f, h * 0.62f)
+            else boltEnds(st, i, ends)
+            drawBolt(c, ends[0], ends[1], ends[2], ends[3], q * 131L + i * 977L + 17L + salt, 0.8f * fade, wd)
         }
     }
 
@@ -801,7 +836,14 @@ class TransitionOverlay(
         val outStart = if (sp.kind == SpotKind.OUTRO) 1000f else sp.coverAfter
         val cs = if (sp.kind == SpotKind.INTRO) 0f else -sp.coverBefore
         val ce = if (sp.kind == SpotKind.OUTRO) 1000f else sp.coverAfter
-        val tt = t - cs
+        // multi-word labels ("ROUND 2|FIGHT!"): each word gets its own impact (flash, shake, lightning)
+        val nW = sp.label.split('|').size
+        val seg = Fx.wordSeg(nW, cs, ce)
+        val k = if (t < cs) 0 else min(nW - 1, ((t - cs) / seg).toInt())
+        val ist = cs + k * seg
+        val mode = if (nW == 1) 0 else if (k < nW - 1) 1 else 2
+        val salt = sp.label.hashCode().toLong() * 31L + k * 7919L
+        val tt = t - ist
 
         // screen shake on impact
         val shk = if (tt in 0f..0.6f) exp(-tt * 8f) else 0f
@@ -818,7 +860,7 @@ class TransitionOverlay(
         val cov = min((t - cs) / 0.15f, (ce - t) / 0.15f).coerceIn(0f, 1f)
         if (sp.style != TStyle.BURST) speedLines(c, t, cov, h * 0.21f)
         scanlines(c, cov)
-        impactFx(c, t, cs, ce, sp.style)
+        impactFx(c, t, ist, ce, sp.style, mode, salt)
 
         // hard retro hit-flash: white, colour, half white
         if (tt >= 0f && tt < 0.18f) {
@@ -1036,13 +1078,25 @@ class TransitionOverlay(
     }
 
     // ---------- label: big italic arcade letters slamming in one by one ----------
-    private fun fitSize(txt: String, maxW: Float): Float {
+    private fun fitSize(txt: String, maxW: Float, cap: Float = bh * 0.2f): Float {
         tFill.textSize = 100f
         val wid100 = tFill.measureText(txt) + 5f * max(0, txt.length - 1)
-        return min(maxW / wid100 * 100f, bh * 0.2f)
+        return min(maxW / wid100 * 100f, cap)
     }
 
     private fun drawLabel(c: Canvas, t: Float, sp: Spot, cs: Float, ce: Float) {
+        val words = sp.label.split('|')
+        val seg = Fx.wordSeg(words.size, cs, ce)
+        for (k in words.indices) {
+            val ws = cs + k * seg
+            val last = k == words.size - 1
+            val we = if (last) ce else ws + seg
+            // a word that is not the last lingers 0.2s so it crosses over with the next one
+            if (t >= ws && (last || t < we + 0.2f)) drawWord(c, t, words[k], ws, we, last && words.size > 1)
+        }
+    }
+
+    private fun drawWord(c: Canvas, t: Float, label: String, cs: Float, ce: Float, big: Boolean) {
         val tt = t - cs
         if (tt < Fx.TEXT_DELAY) return
         val exitP = ((t - (ce - 0.12f)) / Fx.EXIT).coerceIn(0f, 1f)
@@ -1050,17 +1104,20 @@ class TransitionOverlay(
         val w = bw.toFloat()
         val h = bh.toFloat()
 
-        var lines = listOf(sp.label)
-        var size = fitSize(sp.label, w * 0.86f)
-        val mid = sp.label.length / 2
+        // the final word (FIGHT!) is drawn much larger and slams in harder
+        val fw = if (big) 0.95f else 0.86f
+        val cap = if (big) bh * 0.40f else bh * 0.2f
+        var lines = listOf(label)
+        var size = fitSize(label, w * fw, cap)
+        val mid = label.length / 2
         var split = -1
-        for (i in sp.label.indices) {
-            if (sp.label[i] == ' ' && (split < 0 || abs(i - mid) < abs(split - mid))) split = i
+        for (i in label.indices) {
+            if (label[i] == ' ' && (split < 0 || abs(i - mid) < abs(split - mid))) split = i
         }
         if (split > 0 && size < h * 0.12f) {
-            val l1 = sp.label.substring(0, split)
-            val l2 = sp.label.substring(split + 1)
-            val s2 = min(fitSize(l1, w * 0.86f), fitSize(l2, w * 0.86f))
+            val l1 = label.substring(0, split)
+            val l2 = label.substring(split + 1)
+            val s2 = min(fitSize(l1, w * fw, cap), fitSize(l2, w * fw, cap))
             if (s2 > size * 1.25f) {
                 lines = listOf(l1, l2)
                 size = s2
@@ -1105,7 +1162,7 @@ class TransitionOverlay(
                 if (ch != ' ') {
                     val p = ((tt - (Fx.TEXT_DELAY + i * Fx.LETTER_STEP)) / Fx.SLAM).coerceIn(0f, 1f)
                     if (p > 0f) {
-                        val sc = (1f + 1.4f * (1f - easeOutBack(p))) * pulse * (1f + 0.9f * easeIn(exitP))
+                        val sc = (1f + (if (big) 2.2f else 1.4f) * (1f - easeOutBack(p))) * pulse * (1f + 0.9f * easeIn(exitP))
                         val rot = (1f - easeOut(p)) * (if (i % 2 == 0) -12f else 12f)
                         val al255 = (min(1f, p * 4f) * (1f - exitP) * 255f).toInt()
                         val s = ch.toString()
@@ -1487,7 +1544,14 @@ class FrameFillProgram(
     }
 }
 
-class Clip(val uri: Uri, val name: String, val durMs: Long, var transAfter: Boolean = true)
+class Clip(
+    val uri: Uri,
+    val name: String,
+    val durMs: Long,
+    var transAfter: Boolean = true,
+    /** Custom text for the transition after this clip (null = automatic "ROUND n | FIGHT!"). */
+    var transText: String? = null
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -1503,7 +1567,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var mergeBtn: Button
     private var inS = 1.0f
-    private var holdS = 1.4f
+    private var holdS = 2.4f
     private var outS = 1.0f
     private var colTop = 0xFF0B1F3A.toInt()
     private var colBottom = 0xFFE63946.toInt()
@@ -1754,15 +1818,17 @@ class MainActivity : ComponentActivity() {
         inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        filters = arrayOf(InputFilter.LengthFilter(22))
+        filters = arrayOf(InputFilter.LengthFilter(30))
     }
 
-    private fun labelFor(st: TStyle, round: Int): String = when (st) {
-        TStyle.BARS -> "FIGHT!"
-        TStyle.SPLIT -> "ROUND $round!"
-        TStyle.BLINDS -> "GET READY!"
-        TStyle.BURST -> "LET'S GO!"
-    }
+    private fun labelFor(st: TStyle, round: Int): String = "ROUND $round|FIGHT!"
+
+    /** "round 1 | fight!" -> "ROUND 1|FIGHT!": words are separated by |, trimmed and upper-cased. */
+    private fun normalizeLabel(raw: String): String =
+        raw.split('|').map { it.trim().uppercase() }.filter { it.isNotEmpty() }.joinToString("|")
+
+    /** Automatic round number: counts only the transitions that are switched on. */
+    private fun autoRound(i: Int): Int = (0..i).count { clips[it].transAfter } + 1
 
     // ---------- screen ----------
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1805,7 +1871,7 @@ class MainActivity : ComponentActivity() {
             lp(10)
         )
         style.addView(slider("Bars in: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { inS = 0.2f + it * 0.1f }, lp(10))
-        style.addView(slider("Hold (full cover): ", 30, 14, { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(10))
+        style.addView(slider("Hold (full cover): ", 40, 24, { "%.1fs".format(it * 0.1f) }) { holdS = it * 0.1f }, lp(10))
         style.addView(slider("Bars out: ", 28, 8, { "%.1fs".format(0.2f + it * 0.1f) }) { outS = 0.2f + it * 0.1f }, lp(10))
         style.addView(colorRow("Top bars", colTop) { colTop = it }, lp(8))
         style.addView(colorRow("Bottom bars", colBottom) { colBottom = it }, lp(0))
@@ -1849,14 +1915,27 @@ class MainActivity : ComponentActivity() {
 
     private fun previewTransition() {
         val styles = TStyle.values()
-        val picks = if (styleChoice == 0) styles.toList() else listOf(styles[styleChoice - 1])
-        val spots = picks.mapIndexed { i, st -> Spot(st, labelFor(st, i + 2), SpotKind.CUT, holdS / 2, holdS / 2) }
+        // play the real transitions (their styles and your texts) in order, exactly like the merge will
+        val spots = mutableListOf<Spot>()
+        var counter = 0
+        for (i in 0 until clips.size - 1) {
+            if (!clips[i].transAfter) continue
+            val st = if (styleChoice == 0) styles[counter % styles.size] else styles[styleChoice - 1]
+            counter++
+            val custom = normalizeLabel(clips[i].transText ?: "")
+            spots.add(Spot(st, custom.ifEmpty { labelFor(st, autoRound(i)) }, SpotKind.CUT, holdS / 2, holdS / 2))
+        }
+        if (spots.isEmpty()) {
+            // no clips added yet: show a sample of the chosen style(s)
+            val picks = if (styleChoice == 0) styles.toList() else listOf(styles[styleChoice - 1])
+            picks.forEachIndexed { i, st -> spots.add(Spot(st, labelFor(st, i + 2), SpotKind.CUT, holdS / 2, holdS / 2)) }
+        }
         preview.play(spots, inS, outS, colTop, colBottom)
     }
 
     private fun previewIntro() {
         val st = if (styleChoice == 0) TStyle.BURST else TStyle.values()[styleChoice - 1]
-        val text = introEdit.text.toString().trim().uppercase().ifEmpty { "LET'S START!" }
+        val text = normalizeLabel(introEdit.text.toString()).ifEmpty { "LET'S START!" }
         preview.play(listOf(Spot(st, text, SpotKind.INTRO, 0f, max(holdS, 1.4f))), inS, outS, colTop, colBottom)
     }
 
@@ -1935,6 +2014,21 @@ class MainActivity : ComponentActivity() {
                     bottomMargin = dp(6)
                 }
                 listBox.addView(chip, clp)
+                if (on) {
+                    val et = textField("ROUND ${autoRound(i)} | FIGHT!", "Transition text (use | for two words)")
+                    et.setText(c.transText ?: "ROUND ${autoRound(i)} | FIGHT!")
+                    et.addTextChangedListener(object : TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, st: Int, cnt: Int, aft: Int) {}
+                        override fun onTextChanged(s: CharSequence?, st: Int, bef: Int, cnt: Int) {}
+                        override fun afterTextChanged(e: Editable?) {
+                            val txt = e?.toString().orEmpty()
+                            c.transText = if (txt.isBlank()) null else txt
+                        }
+                    })
+                    listBox.addView(et, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) })
+                }
             } else {
                 listBox.addView(View(this), LinearLayout.LayoutParams(1, dp(4)))
             }
@@ -2013,10 +2107,11 @@ class MainActivity : ComponentActivity() {
             if (!clips[i].transAfter) continue
             val st = if (styleChoice == 0) styles[counter % styles.size] else styles[styleChoice - 1]
             counter++
-            junction[i] = Spot(st, labelFor(st, i + 2), SpotKind.CUT, holdS / 2, holdS / 2)
+            val custom = normalizeLabel(clips[i].transText ?: "")
+            junction[i] = Spot(st, custom.ifEmpty { labelFor(st, autoRound(i)) }, SpotKind.CUT, holdS / 2, holdS / 2)
         }
-        val introText = introEdit.text.toString().trim().uppercase().ifEmpty { "LET'S START!" }
-        val outroText = outroEdit.text.toString().trim().uppercase().ifEmpty { "IT'S FINISHED!" }
+        val introText = normalizeLabel(introEdit.text.toString()).ifEmpty { "LET'S START!" }
+        val outroText = normalizeLabel(outroEdit.text.toString()).ifEmpty { "IT'S FINISHED!" }
         val introStyle = if (styleChoice == 0) TStyle.BURST else styles[styleChoice - 1]
         val outroStyle = if (styleChoice == 0) TStyle.BARS else styles[styleChoice - 1]
         val introSpot = if (introOn) Spot(introStyle, introText, SpotKind.INTRO, 0f, max(holdS, 1.4f)) else null
