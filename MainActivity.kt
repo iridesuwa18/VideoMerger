@@ -27,6 +27,9 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
@@ -74,11 +77,14 @@ import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -91,16 +97,19 @@ import androidx.media3.transformer.Transformer
 import com.google.common.collect.ImmutableList
 import java.io.File
 import java.io.OutputStream
+import java.nio.ByteOrder
 import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /** Saturation/value square for the colour picker. */
@@ -1974,6 +1983,311 @@ class FrameFillProgram(
     }
 }
 
+
+// =====================================================================================
+//  Quiet-part detection + fast-forward overlay
+// =====================================================================================
+
+/** One quiet stretch of a clip that gets sped up (seconds, measured in the source clip). */
+class Quiet(val startS: Float, val endS: Float)
+
+/** Listens to a clip's audio track and measures how loud every 50 ms is. */
+object QuietScanner {
+    const val WIN_S = 0.05f
+
+    /** Loudness in dBFS per 50 ms window, or null when the clip has no audio / it can't be decoded. */
+    fun levels(
+        ctx: Context, uri: Uri, durS: Float,
+        cancelled: () -> Boolean, progress: (Float) -> Unit
+    ): FloatArray? {
+        val ex = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            ex.setDataSource(ctx, uri, null)
+            var track = -1
+            var fmt: MediaFormat? = null
+            for (i in 0 until ex.trackCount) {
+                val f = ex.getTrackFormat(i)
+                if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) { track = i; fmt = f; break }
+            }
+            if (track < 0 || fmt == null) return null
+            ex.selectTrack(track)
+            codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            codec.configure(fmt, null, null, 0)
+            codec.start()
+
+            var sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
+            var ch = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
+            var isFloat = false
+
+            var out = FloatArray(2048)
+            var n = 0
+            var sumSq = 0.0
+            var cnt = 0
+            fun emit() {
+                val ms = sumSq / (cnt.toDouble() * ch)
+                if (n == out.size) out = out.copyOf(out.size * 2)
+                out[n++] = (10.0 * log10(ms + 1e-10)).toFloat().coerceAtLeast(-100f)
+                sumSq = 0.0
+                cnt = 0
+            }
+
+            val info = MediaCodec.BufferInfo()
+            var inDone = false
+            var outDone = false
+            var idle = 0
+            while (!outDone) {
+                if (cancelled()) return null
+                if (!inDone) {
+                    val ii = codec.dequeueInputBuffer(5_000)
+                    if (ii >= 0) {
+                        val ib = codec.getInputBuffer(ii)!!
+                        val sz = ex.readSampleData(ib, 0)
+                        if (sz < 0) {
+                            codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inDone = true
+                        } else {
+                            codec.queueInputBuffer(ii, 0, sz, ex.sampleTime, 0)
+                            if (durS > 0f) progress(min(1f, ex.sampleTime / 1_000_000f / durS))
+                            ex.advance()
+                        }
+                    }
+                }
+                val oi = codec.dequeueOutputBuffer(info, 5_000)
+                if (oi >= 0) {
+                    idle = 0
+                    if (info.size > 0) {
+                        val ob = codec.getOutputBuffer(oi)!!
+                        ob.position(info.offset)
+                        ob.limit(info.offset + info.size)
+                        ob.order(ByteOrder.nativeOrder())
+                        val spw = max(1, (sr * WIN_S).toInt())
+                        if (isFloat) {
+                            val fb = ob.asFloatBuffer()
+                            while (fb.remaining() >= ch) {
+                                for (k in 0 until ch) { val v = fb.get(); sumSq += (v * v).toDouble() }
+                                cnt++
+                                if (cnt >= spw) emit()
+                            }
+                        } else {
+                            val sb = ob.asShortBuffer()
+                            while (sb.remaining() >= ch) {
+                                for (k in 0 until ch) { val v = sb.get() / 32768f; sumSq += (v * v).toDouble() }
+                                cnt++
+                                if (cnt >= spw) emit()
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(oi, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+                } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val f = codec.outputFormat
+                    if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sr = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) ch = max(1, f.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+                    // 4 = AudioFormat.ENCODING_PCM_FLOAT
+                    isFloat = f.containsKey("pcm-encoding") && f.getInteger("pcm-encoding") == 4
+                } else if (oi == MediaCodec.INFO_TRY_AGAIN_LATER && inDone) {
+                    if (++idle > 400) break   // decoder stalled: use what we have
+                }
+            }
+            if (cnt > 0) emit()
+            return if (n == 0) null else out.copyOf(n)
+        } finally {
+            try { codec?.stop() } catch (e: Exception) { }
+            try { codec?.release() } catch (e: Exception) { }
+            try { ex.release() } catch (e: Exception) { }
+        }
+    }
+}
+
+/** Turns a loudness curve into a short list of "nothing is happening here" stretches. */
+object QuietPlan {
+    private const val PAD_S = 0.35f      // stay at normal speed this long after sound stops / before it starts
+    private const val MIN_FAST_S = 1.0f  // never bother speeding up less than this
+    private const val BLIP_S = 0.25f     // a noise this short inside a quiet stretch doesn't break it
+    private const val MAX_PER_CLIP = 60
+
+    fun find(
+        levels: FloatArray, thrDb: Float, minS: Float, durS: Float,
+        protHead: Float, protTail: Float
+    ): List<Quiet> {
+        val n = levels.size
+        val win = QuietScanner.WIN_S
+        val quiet = BooleanArray(n) { levels[it] < thrDb }
+
+        // bridge tiny blips (a click, a cough) that sit between two quiet stretches
+        val blip = (BLIP_S / win).toInt()
+        var i = 0
+        while (i < n) {
+            if (!quiet[i]) {
+                var j = i
+                while (j < n && !quiet[j]) j++
+                if (i > 0 && j < n && j - i <= blip) for (k in i until j) quiet[k] = true
+                i = j
+            } else i++
+        }
+
+        val found = ArrayList<Quiet>()
+        i = 0
+        while (i < n) {
+            if (quiet[i]) {
+                var j = i
+                while (j < n && quiet[j]) j++
+                val s = i * win
+                val e = j * win
+                i = j
+                if (e - s >= minS) {
+                    val a = max(s + PAD_S, protHead)
+                    val b = min(e - PAD_S, durS - protTail)
+                    if (b - a >= MIN_FAST_S) found.add(Quiet(snap(a), snap(b)))
+                }
+            } else i++
+        }
+        if (found.size > MAX_PER_CLIP) {
+            val keep = found.sortedByDescending { it.endS - it.startS }.take(MAX_PER_CLIP)
+            return keep.sortedBy { it.startS }
+        }
+        return found
+    }
+
+    private fun snap(x: Float): Float = (x * 1000f).roundToInt() / 1000f
+}
+
+/** Two reusable full-frame bitmaps, shared by all fast-forward overlays of one export. */
+class FfBuf(private val w: Int, private val h: Int) {
+    private var bmps: Array<Bitmap>? = null
+    private var cvs: List<Canvas> = emptyList()
+    private var flip = 0
+
+    fun next(): Pair<Bitmap, Canvas> {
+        var b = bmps
+        if (b == null) {
+            b = arrayOf(
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            )
+            bmps = b
+            cvs = b.map { Canvas(it) }
+        }
+        flip = 1 - flip
+        b[flip].eraseColor(Color.TRANSPARENT)
+        return Pair(b[flip], cvs[flip])
+    }
+
+    fun free() {
+        bmps = null
+        cvs = emptyList()
+    }
+}
+
+/** "»» FAST FORWARD 2X" badge plus a scrolling chevron strip along the bottom. */
+class FastForwardOverlay(
+    private val buf: FfBuf,
+    w: Int,
+    h: Int,
+    private val segS: Float,
+    private val speed: Float
+) : BitmapOverlay() {
+
+    private val ww = max(2, w).toFloat()
+    private val hh = max(2, h).toFloat()
+    private val u = min(ww, hh) / 100f
+    private val ink = 0xFF0A0C12.toInt()
+    private val gold = 0xFFFFD23F.toInt()
+    private var firstPtUs = -1L
+
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
+        textSkewX = -0.22f
+        color = Color.WHITE
+        textSize = u * 4.4f
+        letterSpacing = 0.06f
+    }
+    private val label = "FAST FORWARD  " + (if (speed % 1f == 0f) "${speed.toInt()}X" else "%.1fX".format(speed))
+    private val labelW = tp.measureText(label)
+    private val path = Path()
+    private val rect = RectF()
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        if (firstPtUs < 0) firstPtUs = presentationTimeUs
+        val t = (presentationTimeUs - firstPtUs) / 1_000_000f
+        val a = min(t / 0.25f, (segS - t) / 0.25f).coerceIn(0f, 1f)
+        val (bmp, c) = buf.next()
+        if (a > 0f) draw(c, t, a)
+        return bmp
+    }
+
+    private fun withA(col: Int, a: Float): Int =
+        (col and 0x00FFFFFF) or ((a * 255f).toInt().coerceIn(0, 255) shl 24)
+
+    private fun chevron(x: Float, y: Float, hgt: Float, out: Path) {
+        val tip = hgt * 0.55f
+        val th = hgt * 0.45f
+        out.moveTo(x, y)
+        out.lineTo(x + th, y)
+        out.lineTo(x + th + tip, y + hgt / 2f)
+        out.lineTo(x + th, y + hgt)
+        out.lineTo(x, y + hgt)
+        out.lineTo(x + tip, y + hgt / 2f)
+        out.close()
+    }
+
+    private fun draw(c: Canvas, t: Float, a: Float) {
+        // ---- bottom strip with scrolling chevrons ----
+        val sh = u * 5.2f
+        p.style = Paint.Style.FILL
+        p.color = withA(ink, 0.62f * a)
+        c.drawRect(0f, hh - sh, ww, hh, p)
+        p.color = withA(gold, a)
+        c.drawRect(0f, hh - sh, ww, hh - sh + u * 0.45f, p)
+        val ch = sh * 0.52f
+        val period = ch * 2.5f
+        val shift = (t * u * 16f * (speed / 2f)) % period
+        val y = hh - sh + (sh - ch) / 2f + u * 0.2f
+        path.reset()
+        var x = -period + shift
+        while (x < ww) {
+            chevron(x, y, ch, path)
+            x += period
+        }
+        p.color = withA(gold, 0.92f * a)
+        c.drawPath(path, p)
+
+        // ---- badge, top left ----
+        val pad = u * 2.4f
+        val ic = u * 4.4f
+        val pillH = u * 8.2f
+        val pillW = pad + ic * 1.8f + u * 1.8f + labelW + pad
+        val left = u * 3f
+        val top = u * 3f
+        rect.set(left, top, left + pillW, top + pillH)
+        p.style = Paint.Style.FILL
+        p.color = withA(ink, 0.80f * a)
+        c.drawRoundRect(rect, pillH / 2f, pillH / 2f, p)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = u * 0.5f
+        p.color = withA(gold, a)
+        c.drawRoundRect(rect, pillH / 2f, pillH / 2f, p)
+        p.style = Paint.Style.FILL
+
+        val pulse = 0.5f + 0.5f * sin(t * 10f)
+        val iy = top + (pillH - ic) / 2f
+        path.reset()
+        chevron(left + pad, iy, ic, path)
+        p.color = withA(gold, (0.35f + 0.65f * pulse) * a)
+        c.drawPath(path, p)
+        path.reset()
+        chevron(left + pad + ic * 0.8f, iy, ic, path)
+        p.color = withA(gold, (0.35f + 0.65f * (1f - pulse)) * a)
+        c.drawPath(path, p)
+
+        tp.alpha = (a * 255f).toInt().coerceIn(0, 255)
+        val base = top + pillH / 2f - (tp.ascent() + tp.descent()) / 2f
+        c.drawText(label, left + pad + ic * 1.8f + u * 1.8f, base, tp)
+    }
+}
+
 class Clip(
     val uri: Uri,
     val name: String,
@@ -2120,6 +2434,17 @@ class MainActivity : ComponentActivity() {
     private var outroOn = true
     private var introText = "LET'S START!"
     private var outroText = "IT'S FINISHED!"
+
+    // skip quiet parts
+    private var ffOn = false
+    private var ffThr = -45f      // dBFS: below this counts as quiet
+    private var ffMin = 2.5f      // seconds of quiet needed before anything is sped up
+    private var ffSpeed = 2f
+    private var ffInfo: TextView? = null
+    private var ffBufCur: FfBuf? = null
+    private var scanToken = 0
+    private val levelCache = java.util.concurrent.ConcurrentHashMap<String, FloatArray>()
+    private val noAudio: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private var fillStats = FillStats()
     private var transformer: Transformer? = null
@@ -2513,6 +2838,10 @@ class MainActivity : ComponentActivity() {
         outroOn = prefs.getBoolean("outroOn", outroOn)
         introText = prefs.getString("introText", introText) ?: introText
         outroText = prefs.getString("outroText", outroText) ?: outroText
+        ffOn = prefs.getBoolean("ffOn", ffOn)
+        ffThr = prefs.getFloat("ffThr", ffThr)
+        ffMin = prefs.getFloat("ffMin", ffMin)
+        ffSpeed = prefs.getFloat("ffSpeed", ffSpeed)
     }
 
     private fun saveSettings() {
@@ -2525,6 +2854,7 @@ class MainActivity : ComponentActivity() {
             .putBoolean("sfxOn", sfxOn).putFloat("sfxVol", sfxVol)
             .putBoolean("introOn", introOn).putBoolean("outroOn", outroOn)
             .putString("introText", it1).putString("outroText", ot1)
+            .putBoolean("ffOn", ffOn).putFloat("ffThr", ffThr).putFloat("ffMin", ffMin).putFloat("ffSpeed", ffSpeed)
             .apply()
     }
 
@@ -2610,6 +2940,23 @@ class MainActivity : ComponentActivity() {
         extras.addView(toggleRow("Sound effects", sfxOn) { sfxOn = it }, lp(8))
         extras.addView(slider("SFX volume", 100, (sfxVol * 100f).roundToInt(), { "$it%" }) { sfxVol = it / 100f }, lp(2))
         root.addView(extras, lp(14))
+
+        // ----- skip quiet parts -----
+        val quietCard = card()
+        quietCard.addView(sectionTitle("SKIP QUIET PARTS"))
+        quietCard.addView(toggleRow("Fast-forward silent stretches", ffOn) { ffOn = it }, lp(8))
+        quietCard.addView(slider("Counts as quiet below", 50, (ffThr + 70f).roundToInt().coerceIn(0, 50), { "${it - 70} dB" }) { ffThr = (it - 70).toFloat() }, lp(4))
+        quietCard.addView(slider("Quiet for at least", 17, ((ffMin - 1.5f) / 0.5f).roundToInt().coerceIn(0, 17), { "%.1fs".format(1.5f + it * 0.5f) }) { ffMin = 1.5f + it * 0.5f }, lp(6))
+        quietCard.addView(slider("Speed", 4, ((ffSpeed - 2f) / 0.5f).roundToInt().coerceIn(0, 4), { "%.1fx".format(2f + it * 0.5f) }) { ffSpeed = 2f + it * 0.5f }, lp(6))
+        quietCard.addView(TextView(this).apply {
+            text = "Lower dB = only near-silence counts. Raise it if room noise stops quiet parts being found."
+            textSize = 12f
+            setTextColor(GRAY)
+        }, lp(8))
+        quietCard.addView(btn("Check my clips", false, small = true) { scanReport() }, lp(12))
+        ffInfo = TextView(this).apply { textSize = 13f; setTextColor(INK); visibility = View.GONE }
+        quietCard.addView(ffInfo, lp(8))
+        root.addView(quietCard, lp(14))
 
         // ----- sticky bottom bar -----
         bottomBar = LinearLayout(this).apply {
@@ -3137,16 +3484,94 @@ class MainActivity : ComponentActivity() {
         transformer?.cancel()
         curSfx?.delete()
         curSfx = null
+        ffBufCur?.free()
         setBusy(false)
         setStatus("Cancelled")
     }
 
+    // ---------- quiet-part helpers ----------
+    private fun levelsFor(c: Clip, cancelled: () -> Boolean, progress: (Float) -> Unit): FloatArray? {
+        val key = c.uri.toString()
+        levelCache[key]?.let { return it }
+        if (key in noAudio) return null
+        val lv = try {
+            QuietScanner.levels(this, c.uri, c.durMs / 1000f, cancelled, progress)
+        } catch (e: Throwable) {
+            null
+        }
+        if (lv != null) levelCache[key] = lv else if (!cancelled()) noAudio.add(key)
+        return lv
+    }
+
+    private fun quietFor(
+        c: Clip, thr: Float, minS: Float, protHead: Float, protTail: Float,
+        cancelled: () -> Boolean, progress: (Float) -> Unit
+    ): List<Quiet> {
+        val durS = c.durMs / 1000f
+        if (durS < 4f) return emptyList()
+        val lv = levelsFor(c, cancelled, progress) ?: return emptyList()
+        return QuietPlan.find(lv, thr, minS, durS, protHead, protTail)
+    }
+
+    /** "Check my clips": listens to every clip and says how much would be sped up. */
+    private fun scanReport() {
+        val info = ffInfo ?: return
+        if (clips.isEmpty()) {
+            Toast.makeText(this, "Add some videos first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val tok = ++scanToken
+        val snap = clips.toList()
+        val thr = ffThr
+        val minS = ffMin
+        val spd = ffSpeed
+        val prot = holdS / 2f + max(inS, outS) + 0.7f
+        info.visibility = View.VISIBLE
+        info.text = "Listening…"
+        Thread {
+            var skipped = 0f
+            var spots = 0
+            var noSound = 0
+            var lastPct = -1
+            snap.forEachIndexed { i, c ->
+                val key = c.uri.toString()
+                val q = quietFor(c, thr, minS, prot, prot, { tok != scanToken }) { f ->
+                    val pct = (f * 100).toInt() / 5 * 5
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        runOnUiThread { if (tok == scanToken) info.text = "Listening… clip ${i + 1}/${snap.size}  $pct%" }
+                    }
+                }
+                lastPct = -1
+                if (key in noAudio) noSound++
+                spots += q.size
+                skipped += q.sumOf { (it.endS - it.startS).toDouble() }.toFloat()
+            }
+            runOnUiThread {
+                if (tok != scanToken) return@runOnUiThread
+                info.text = if (spots == 0) {
+                    "No quiet stretches found at these settings." +
+                        (if (noSound > 0) "  ($noSound clip(s) have no sound.)" else "")
+                } else {
+                    "Found $spots quiet part${if (spots == 1) "" else "s"}  ·  %.0fs sped up %s, saves about %.0fs".format(
+                        skipped, "%.1fx".format(spd), skipped - skipped / spd
+                    ) + (if (noSound > 0) "  ($noSound clip(s) have no sound.)" else "")
+                }
+            }
+        }.start()
+    }
+
+    // ---------- merge ----------
     private fun merge() {
         overlays = emptyList()
+        ffBufCur?.free()
+        ffBufCur = null
         if (clips.size < 2) {
             Toast.makeText(this, "Add at least 2 videos", Toast.LENGTH_SHORT).show()
             return
         }
+        saveSettings()
+        scanToken++   // stop any "check my clips" scan that is still listening
         val n = clips.size
         val (w, h) = targetSize(clips[0].uri)
         val styles = TStyle.values()
@@ -3167,22 +3592,79 @@ class MainActivity : ComponentActivity() {
         val outroStyle = if (styleChoice == 0) TStyle.BARS else styles[styleChoice - 1]
         val introSpot = if (introOn) Spot(introStyle, introT, SpotKind.INTRO, 0f, max(holdS, 1.4f)) else null
         val outroSpot = if (outroOn) Spot(outroStyle, outroT, SpotKind.OUTRO, max(holdS * 1.2f, 1.8f), 0f) else null
+        val heads = Array(n) { if (it == 0) introSpot else junction[it - 1] }
+        val tails = Array(n) { if (it == n - 1) outroSpot else junction[it] }
 
+        setBusy(true)
+        progressBar.progress = 0
+        val tok = ++exportToken
+
+        if (!ffOn) {
+            buildAndExport(tok, w, h, heads, tails, junction, introSpot, outroSpot, null)
+            return
+        }
+
+        // listen to the clips first (on a worker thread), then build
+        val snap = clips.toList()
+        val thr = ffThr
+        val minS = ffMin
+        setStatus("Listening for quiet parts…")
+        Thread {
+            var lastPct = -1
+            val plans = snap.mapIndexed { i, c ->
+                // keep the transition windows untouched
+                val pHead = heads[i]?.let { it.coverAfter + outS + 0.7f } ?: 0f
+                val pTail = tails[i]?.let { it.coverBefore + inS + 0.7f } ?: 0f
+                val q = quietFor(c, thr, minS, pHead, pTail, { tok != exportToken }) { f ->
+                    val pct = (f * 100).toInt() / 5 * 5
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        runOnUiThread {
+                            if (tok == exportToken) setStatus("Listening for quiet parts… clip ${i + 1}/${snap.size}  $pct%")
+                        }
+                    }
+                }
+                lastPct = -1
+                q
+            }
+            runOnUiThread {
+                if (tok != exportToken) return@runOnUiThread
+                buildAndExport(tok, w, h, heads, tails, junction, introSpot, outroSpot, plans)
+            }
+        }.start()
+    }
+
+    private fun buildAndExport(
+        tok: Int, w: Int, h: Int,
+        heads: Array<Spot?>, tails: Array<Spot?>, junction: Array<Spot?>,
+        introSpot: Spot?, outroSpot: Spot?,
+        plans: List<List<Quiet>>?
+    ) {
+        val n = clips.size
+        val speed = ffSpeed
         val made = mutableListOf<TransitionOverlay>()
+        val ffBuf = FfBuf(w, h)
+        ffBufCur = ffBuf
         fillStats = FillStats()
-        val items = clips.mapIndexed { i, c ->
+
+        fun mediaFor(c: Clip, startMs: Int, endMs: Int): MediaItem {
+            if (startMs <= 0 && endMs < 0) return MediaItem.fromUri(c.uri)
+            val cc = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(startMs.toLong().coerceAtLeast(0L))
+            if (endMs >= 0) cc.setEndPositionMs(endMs.toLong())
+            return MediaItem.Builder().setUri(c.uri).setClippingConfiguration(cc.build()).build()
+        }
+
+        // a normal-speed piece; head / tail transitions only where this piece really is the start / end
+        fun normalItem(c: Clip, startMs: Int, endMs: Int, segS: Float, head: Spot?, tail: Spot?): EditedMediaItem {
             val fx = mutableListOf<Effect>(
                 Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
             )
-            val head = if (i == 0) introSpot else junction[i - 1]
-            val tail = if (i == n - 1) outroSpot else junction[i]
             if (head != null || tail != null) {
-                val clipS = c.durMs / 1000f
-                val ov = TransitionOverlay(w, h, inS, outS, colTop, colBottom, clipS, head, tail)
+                val ov = TransitionOverlay(w, h, inS, outS, colTop, colBottom, segS, head, tail)
                 made.add(ov)
                 fx.add(
                     FrameFillEffect(
-                        clipS, head != null, tail != null,
+                        segS, head != null, tail != null,
                         (head?.let { it.coverAfter + outS } ?: 0f) + 0.4f,
                         (tail?.let { it.coverBefore + inS } ?: 0f) + 0.4f,
                         fillStats
@@ -3190,19 +3672,69 @@ class MainActivity : ComponentActivity() {
                 )
                 fx.add(OverlayEffect(ImmutableList.of<TextureOverlay>(ov)))
             }
-            EditedMediaItem.Builder(MediaItem.fromUri(c.uri))
+            return EditedMediaItem.Builder(mediaFor(c, startMs, endMs))
                 .setEffects(Effects(emptyList(), fx))
                 .build()
         }
+
+        // a quiet piece: sped up, with the FAST FORWARD badge
+        fun fastItem(c: Clip, startMs: Int, endMs: Int): Pair<EditedMediaItem, Float> {
+            val segOut = (endMs - startMs) / 1000f / speed
+            val ov = FastForwardOverlay(ffBuf, w, h, segOut, speed)
+            val fx = listOf<Effect>(
+                SpeedChangeEffect(speed),
+                Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT),
+                FrameFillEffect(segOut, true, true, segOut + 2f, segOut + 2f, fillStats),
+                OverlayEffect(ImmutableList.of<TextureOverlay>(ov))
+            )
+            val sonic = SonicAudioProcessor().apply { setSpeed(speed) }
+            val item = EditedMediaItem.Builder(mediaFor(c, startMs, endMs))
+                .setEffects(Effects(listOf<AudioProcessor>(sonic), fx))
+                .build()
+            return Pair(item, segOut)
+        }
+
+        val items = ArrayList<EditedMediaItem>()
+        val outDur = FloatArray(n)
+        clips.forEachIndexed { i, c ->
+            val head = heads[i]
+            val tail = tails[i]
+            val durS = c.durMs / 1000f
+            val q = plans?.getOrNull(i) ?: emptyList()
+            if (q.isEmpty()) {
+                items.add(normalItem(c, 0, -1, durS, head, tail))
+                outDur[i] = durS
+            } else {
+                var cur = 0
+                var total = 0f
+                for (r in q) {
+                    val a = (r.startS * 1000f).roundToInt()
+                    val b = (r.endS * 1000f).roundToInt()
+                    if (a > cur) {
+                        val sec = (a - cur) / 1000f
+                        items.add(normalItem(c, cur, a, sec, if (cur == 0) head else null, null))
+                        total += sec
+                    }
+                    val (fi, fs) = fastItem(c, a, b)
+                    items.add(fi)
+                    total += fs
+                    cur = b
+                }
+                val lastS = max(0.1f, durS - cur / 1000f)
+                items.add(normalItem(c, cur, -1, lastS, null, tail))
+                total += lastS
+                outDur[i] = total
+            }
+        }
         overlays = made
 
-        // sound cues, placed on the final timeline
+        // sound cues, placed on the final timeline (after any speed-ups)
         val events = ArrayList<SoundEvent>()
         var acc = 0f
         var durationsOk = true
         clips.forEachIndexed { i, c ->
-            val d = c.durMs / 1000f
-            if (d <= 0f) durationsOk = false
+            val d = outDur[i]
+            if (c.durMs <= 0L) durationsOk = false
             if (i == 0 && introSpot != null) events.addAll(Fx.soundFor(introSpot, 0f, inS, outS))
             acc += d
             if (i < n - 1) {
@@ -3214,9 +3746,6 @@ class MainActivity : ComponentActivity() {
         val totalS = acc
         val vol = sfxVol
 
-        setBusy(true)
-        progressBar.progress = 0
-        val tok = ++exportToken
         if (sfxOn && durationsOk && events.isNotEmpty()) {
             setStatus("Making sounds…")
             val wav = File(cacheDir, "sfx.wav").also { it.delete() }
@@ -3266,6 +3795,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     handler.removeCallbacksAndMessages(null)
                     sfx?.delete()
+                    ffBufCur?.free()
                     setBusy(false)
                     setStatus("Failed: ${exportException.message}")
                 }
@@ -3306,6 +3836,7 @@ class MainActivity : ComponentActivity() {
                     setStatus("Done. Saved to Movies/VideoMerger")
                     resultRow.visibility = View.VISIBLE
                     overlays.forEach { it.freeFrames() }
+                    ffBufCur?.free()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
